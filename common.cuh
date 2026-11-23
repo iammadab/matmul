@@ -64,5 +64,6 @@ static inline void compare_arr(const half *expected, const half *actual,
 }
 
 int run_matmul(MatmulLauncher target_launch);
+int run_benchmark(MatmulLauncher launch);
 
 #endif
