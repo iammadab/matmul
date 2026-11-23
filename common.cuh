@@ -63,7 +63,7 @@ static inline void compare_arr(const half *expected, const half *actual,
   printf("max relative error: %g\n", max_relative_diff);
 }
 
-int run_matmul(MatmulLauncher target_launch);
 int run_benchmark(MatmulLauncher launch);
+int run_correctness(MatmulLauncher reference, MatmulLauncher target);
 
 #endif
