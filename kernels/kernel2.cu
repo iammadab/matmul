@@ -1,15 +1,88 @@
 #include "../common.cuh"
 
-// TODO: Implement Kernel 2: tensor-core matmul using TMA and an epilogue.
-// The host launcher should prepare any required tensor maps/resources and
-// launch the kernel for the requested matrix dimensions.
-static void launch_kernel2(int M, int N, int K, const half *A, const half *B,
-                           half *C) {
-  // create tensor map for A and B
-  // the pass this to the actual kernel
-  // what else does the actual kernel need?
-  // needs pointers to A, B and C (c for the epilogue)
+__global__ void kernel2(int M, int N, int K, const CUtensorMap AMap, const CUtensorMap BMap, half *C) {
+  // TODO
+
+  /*
+  *
+  * - Implementation Breakdown
+    - process
+      - we need to move 64 x 64 tiles from global memory to shared memory (swizzled 128B)
+        - TMA
+          - to do TMA we need the tensorMap for A and B
+      - we need to issue 4 wgmma instructions of shape (64 x 16)
+        - WGMMA
+          - to do this we need the shared_mem_descriptor
+
+    - functions
+      - tensor_map creation function
+      - shared_mem descriptor function
+
+    - threads perspective
+      - one warpgroup takes a 64 x 64 output tile of C
+      - in that warp group one thread is responsible for the TMA load (e.g. thread_0, or elect_sync)
+      - then all threads in that warp group participate in the wgmma compute
+      - when the entire 64x64 output tile is computed, we do the epilogue
+  *
+  *
+  */
 }
+
+CUtensorMap make_tmap(const half *addr, int globalM, int globalN, int tileM, int tileN) {
+  CUtensorMap TMap;
+
+  const cuuint64_t globalDim[2] = {globalN, globalM};
+  const cuuint64_t globalStrides[1] = {globalN * sizeof(half)};
+  const cuuint32_t boxDim[2] = {tileN, tileM};
+  const cuuint32_t elementStrides[2] = {1, 1};
+
+  CUresult tmap_result = cuTensorMapEncodeTiled(
+    &TMap,
+    CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+    2,
+    addr,
+    globalDim,
+    globalStrides,
+    boxDim,
+    elementStrides,
+    CU_TENSOR_MAP_INTERLEAVE_NONE,
+    // TODO: this depends on the shape
+    CU_TENSOR_MAP_SWIZZLE_128B,
+    CU_TENSOR_MAP_L2_PROMOTION_NONE,
+    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
+  );
+
+  assert(tmap_result == CUDA_SUCCESS);
+
+  return TMap;
+}
+
+static void launch_kernel2(int M, int N, int K, const half *A, const half *B, half *C) {
+  // TMA tile dimensions
+  const int BM = 64;
+  const int BK = 64;
+  const int BN = 64;
+
+  // create a tensor map
+  CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
+  // create b tensor map
+  CUtensorMap BMap = make_tmap(B, K, N, BK, BM);
+
+  // launch configuration
+  
+  // block dimension: 1D with 128 threads
+  // 4 warps in a warpgroup, 32 threads each
+  int THREADS_PER_BLOCK = 128;
+
+  // grid dimension
+  int m_tiles = (M + BM - 1) / BM;
+  int n_tiles = (N + BN - 1) / BN;
+
+  // launch the kernel
+  kernel2<<<m_tiles * n_tiles, THREADS_PER_BLOCK>>>(M, N, K, AMap, BMap, C);
+}
+
+
 
 int main(void) {
   // run a correctness check against cublas
@@ -18,26 +91,3 @@ int main(void) {
   return run_benchmark(launch_kernel2);
 }
 
-/*
- *
- * - Implementation Breakdown
-	- process
-		- we need to move 64 x 64 tiles from global memory to shared memory (swizzled 128B)
-			- TMA
-				- to do TMA we need the tensorMap for A and B
-		- we need to issue 4 wgmma instructions of shape (64 x 16)
-			- WGMMA
-				- to do this we need the shared_mem_descriptor
-
-	- functions
-		- tensor_map creation function
-		- shared_mem descriptor function
-
-	- threads perspective
-		- one warpgroup takes a 64 x 64 output tile of C
-		- in that warp group one thread is responsible for the TMA load (e.g. thread_0, or elect_sync)
-		- then all threads in that warp group participate in the wgmma compute
-		- when the entire 64x64 output tile is computed, we do the epilogue
- *
- *
-*/
