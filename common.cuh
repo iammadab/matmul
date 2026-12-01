@@ -19,11 +19,11 @@
 
 #define EPSILON 1e-2f
 
-typedef void (*MatmulLauncher)(int M, int N, int K, float alpha, float beta,
-                               const half *A, const half *B, half *C);
+typedef void (*MatmulLauncher)(int M, int N, int K, const half *A,
+                               const half *B, half *C);
 
-void launch_cublas(int M, int N, int K, float alpha, float beta,
-                   const half *A, const half *B, half *C);
+void launch_cublas(int M, int N, int K, const half *A, const half *B,
+                   half *C);
 
 static inline half *rand_init(size_t size) {
   half *array = (half *) malloc(size * sizeof(*array));

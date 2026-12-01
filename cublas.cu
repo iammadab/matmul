@@ -11,9 +11,11 @@
     }                                                                        \
   } while (0)
 
-void launch_cublas(int M, int N, int K, float alpha, float beta,
-                   const half *A, const half *B, half *C) {
+void launch_cublas(int M, int N, int K, const half *A, const half *B,
+                   half *C) {
   static cublasHandle_t handle = nullptr;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
   if (handle == nullptr) {
     CUBLAS_CHECK(cublasCreate(&handle));
   }
