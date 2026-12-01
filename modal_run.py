@@ -41,7 +41,7 @@ def build_benchmark(target: str) -> str:
     sources.extend(f"/root/matmul/{source}" for source in config["sources"])
     executable = f"/tmp/{target}_benchmark"
     subprocess.run(
-        command + sources + ["-lcublas", "-o", executable],
+        command + sources + ["-lcublas", "-lcuda", "-o", executable],
         check=True,
     )
     return executable

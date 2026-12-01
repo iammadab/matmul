@@ -1,6 +1,11 @@
 #include "../common.cuh"
+#include <cuda.h>
 
-__global__ void kernel2(int M, int N, int K, const CUtensorMap AMap, const CUtensorMap BMap, half *C) {
+__global__ void kernel2(
+    int M, int N, int K,
+    const __grid_constant__ CUtensorMap AMap,
+    const __grid_constant__ CUtensorMap BMap,
+    half *C) {
   // TODO
 
   /*
@@ -28,61 +33,67 @@ __global__ void kernel2(int M, int N, int K, const CUtensorMap AMap, const CUten
   */
 }
 
-CUtensorMap make_tmap(const half *addr, int globalM, int globalN, int tileM, int tileN) {
-  CUtensorMap TMap;
+CUtensorMap make_tmap(const half *addr, cuuint64_t globalM, cuuint64_t globalN, cuuint32_t tileM, cuuint32_t tileN) {
+  CUtensorMap TMap{};
 
   const cuuint64_t globalDim[2] = {globalN, globalM};
   const cuuint64_t globalStrides[1] = {globalN * sizeof(half)};
   const cuuint32_t boxDim[2] = {tileN, tileM};
   const cuuint32_t elementStrides[2] = {1, 1};
 
-  CUresult tmap_result = cuTensorMapEncodeTiled(
+  const CUresult tmap_result = cuTensorMapEncodeTiled(
     &TMap,
     CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
     2,
-    addr,
+    const_cast<half *>(addr),
     globalDim,
     globalStrides,
     boxDim,
     elementStrides,
     CU_TENSOR_MAP_INTERLEAVE_NONE,
-    // TODO: this depends on the shape
+    // For FP16, a 64-element contiguous tile row is 128 bytes.
     CU_TENSOR_MAP_SWIZZLE_128B,
     CU_TENSOR_MAP_L2_PROMOTION_NONE,
     CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
   );
 
-  assert(tmap_result == CUDA_SUCCESS);
+  if (tmap_result != CUDA_SUCCESS) {
+    const char *error_string = nullptr;
+    cuGetErrorString(tmap_result, &error_string);
+    fprintf(stderr, "cuTensorMapEncodeTiled failed: %s (%d)\n",
+            error_string != nullptr ? error_string : "unknown error",
+            static_cast<int>(tmap_result));
+    exit(EXIT_FAILURE);
+  }
 
   return TMap;
 }
 
 static void launch_kernel2(int M, int N, int K, const half *A, const half *B, half *C) {
   // TMA tile dimensions
-  const int BM = 64;
-  const int BK = 64;
-  const int BN = 64;
+  constexpr cuuint32_t BM = 64;
+  constexpr cuuint32_t BK = 64;
+  constexpr cuuint32_t BN = 64;
 
   // create a tensor map
   CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
   // create b tensor map
-  CUtensorMap BMap = make_tmap(B, K, N, BK, BM);
+  CUtensorMap BMap = make_tmap(B, K, N, BK, BN);
 
   // launch configuration
   
   // block dimension: 1D with 128 threads
   // 4 warps in a warpgroup, 32 threads each
-  int THREADS_PER_BLOCK = 128;
+  constexpr int THREADS_PER_BLOCK = 128;
 
   // grid dimension
-  int m_tiles = (M + BM - 1) / BM;
-  int n_tiles = (N + BN - 1) / BN;
+  const int m_tiles = (M + BM - 1) / BM;
+  const int n_tiles = (N + BN - 1) / BN;
 
   // launch the kernel
   kernel2<<<m_tiles * n_tiles, THREADS_PER_BLOCK>>>(M, N, K, AMap, BMap, C);
+  CHECK_ERR(cudaGetLastError());
 }
-
-
 
 int main(void) {
   // run a correctness check against cublas
@@ -90,4 +101,3 @@ int main(void) {
   // run the benchmark on the target GPU
   return run_benchmark(launch_kernel2);
 }
-
