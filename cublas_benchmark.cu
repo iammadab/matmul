@@ -11,8 +11,8 @@
     }                                                                        \
   } while (0)
 
-static void launch_cublas(int M, int N, int K, float alpha, float beta,
-                          const half *A, const half *B, half *C) {
+void launch_cublas(int M, int N, int K, float alpha, float beta,
+                   const half *A, const half *B, half *C) {
   static cublasHandle_t handle = nullptr;
   if (handle == nullptr) {
     CUBLAS_CHECK(cublasCreate(&handle));
@@ -32,6 +32,8 @@ static void launch_cublas(int M, int N, int K, float alpha, float beta,
       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
+#ifndef MATMUL_NO_MAIN
 int main(void) {
   return run_benchmark(launch_cublas);
 }
+#endif
