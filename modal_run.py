@@ -36,11 +36,41 @@ def build_cublas_benchmark():
     )
 
 
+def build_kernel2_benchmark():
+    subprocess.run(
+        [
+            "nvcc",
+            "-std=c++17",
+            "-arch=sm_90a",
+            "-DMATMUL_NO_MAIN",
+            "/root/matmul/common.cu",
+            "/root/matmul/cublas_benchmark.cu",
+            "/root/matmul/kernels/kernel2.cu",
+            "-lcublas",
+            "-o",
+            "/tmp/kernel2_benchmark",
+        ],
+        check=True,
+    )
+
+
 @app.function(image=benchmark_image, gpu="H100", timeout=1800)
 def benchmark_cublas_remote():
     build_cublas_benchmark()
     result = subprocess.run(
         ["/tmp/cublas_benchmark"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout
+
+
+@app.function(image=benchmark_image, gpu="H100", timeout=1800)
+def benchmark_kernel2_remote():
+    build_kernel2_benchmark()
+    result = subprocess.run(
+        ["/tmp/kernel2_benchmark"],
         check=True,
         capture_output=True,
         text=True,
@@ -77,6 +107,36 @@ def profile_cublas_remote():
     return gzip.compress(reports[0].read_bytes())
 
 
+@app.function(image=profile_image, gpu="H100", timeout=1800)
+def profile_kernel2_remote():
+    build_kernel2_benchmark()
+    subprocess.run(
+        [
+            "ncu",
+            "--set",
+            "full",
+            "--target-processes",
+            "all",
+            "--clock-control",
+            "none",
+            # Skip cuBLAS + Kernel 2 correctness launches and three warmups.
+            "--launch-skip",
+            "5",
+            "--launch-count",
+            "1",
+            "-f",
+            "--export",
+            "/tmp/kernel2",
+            "/tmp/kernel2_benchmark",
+        ],
+        check=True,
+    )
+    reports = list(Path("/tmp").glob("kernel2.ncu-rep*"))
+    if len(reports) != 1:
+        raise RuntimeError("expected one Nsight Compute report")
+    return gzip.compress(reports[0].read_bytes())
+
+
 @app.local_entrypoint()
 def main(*args: str):
     if len(args) == 0:
@@ -85,7 +145,7 @@ def main(*args: str):
     elif len(args) == 2:
         operation, target = args
     else:
-        raise ValueError("usage: benchmark|profile cublas")
+        raise ValueError("usage: benchmark|profile cublas|kernel2")
 
     print(f"operation: {operation} {target}")
 
@@ -93,21 +153,25 @@ def main(*args: str):
     output_dir = Path("benchmarks")
     output_dir.mkdir(exist_ok=True)
 
-    if target != "cublas":
-        raise ValueError("only the cublas target is available currently")
+    targets = {
+        "cublas": (benchmark_cublas_remote, profile_cublas_remote),
+        "kernel2": (benchmark_kernel2_remote, profile_kernel2_remote),
+    }
+    if target not in targets:
+        raise ValueError("target must be cublas or kernel2")
 
     if operation == "benchmark":
-        output = benchmark_cublas_remote.remote()
-        output_path = output_dir / f"cublas-{timestamp}.txt"
+        output = targets[target][0].remote()
+        output_path = output_dir / f"{target}-{timestamp}.txt"
         output_path.write_text(output)
         print(output, end="")
         print(f"saved benchmark output to {output_path}")
         return
 
     if operation == "profile":
-        compressed_report = profile_cublas_remote.remote()
+        compressed_report = targets[target][1].remote()
         report = gzip.decompress(compressed_report)
-        report_path = (output_dir / f"cublas-{timestamp}.ncu-repz").resolve()
+        report_path = (output_dir / f"{target}-{timestamp}.ncu-repz").resolve()
         report_path.write_bytes(report)
         ncu_ui = shutil.which("ncu-ui")
         if ncu_ui is None:
