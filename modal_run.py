@@ -22,12 +22,12 @@ profile_image = profile_image.add_local_dir(".", remote_path="/root/matmul")
 TARGETS = {
     "cublas": {
         "sources": ["cublas.cu", "cublas_benchmark.cu"],
-        "arch": "sm_90a",
+        "gencode": "arch=compute_90a,code=sm_90a",
         "profile_launch_skip": 3,
     },
     "kernel2": {
         "sources": ["cublas.cu", "kernels/kernel2.cu"],
-        "arch": "sm_90a",
+        "gencode": "arch=compute_90a,code=sm_90a",
         # Skip cuBLAS + Kernel 2 correctness launches and three warmups.
         "profile_launch_skip": 5,
     },
@@ -36,7 +36,7 @@ TARGETS = {
 
 def build_benchmark(target: str) -> str:
     config = TARGETS[target]
-    command = ["nvcc", "-std=c++17", f"-arch={config['arch']}"]
+    command = ["nvcc", "-std=c++17", f"-gencode={config['gencode']}"]
     sources = ["/root/matmul/common.cu"]
     sources.extend(f"/root/matmul/{source}" for source in config["sources"])
     executable = f"/tmp/{target}_benchmark"

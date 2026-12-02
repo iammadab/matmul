@@ -25,15 +25,25 @@ __device__ uint64_t shared_mem_descriptor(half* ptr) {
   return descriptor;
 }
 
-__device__ void wgmma(float* acc, half* sA, half* sB, int scale_d) {
-  // what will this require as input?
-  // the instruction
-  // wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16
-  //  d, desc_a, desc_b, scale_d, scale_a, scale_b, trans_a, trans_b
-  //
-  // here is where I'd pass the 32 registers
-  // need a way to create the descriptors for A and B
-  // scale_d this will be based on a bool
+__device__ __forceinline__ void wgmma(float (&d)[32], uint64_t desc_a,
+                                      uint64_t desc_b) {
+  asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, "
+      "%8, %9, %10, %11, %12, %13, %14, %15, "
+      "%16, %17, %18, %19, %20, %21, %22, %23, "
+      "%24, %25, %26, %27, %28, %29, %30, %31}, "
+      "%32, %33, 1, 1, 1, 0, 0;"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+        "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+        "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]),
+        "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+        "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
+        "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+        "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
+        "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "l"(desc_a), "l"(desc_b)
+  );
 }
 
 __global__ void kernel2(
@@ -59,7 +69,7 @@ __global__ void kernel2(
   // initialize result accumulators for each thread
   // i.e (WGMMA_M * WGMMA_N) / 128 == WGMMA_N / 2
   // since WGMMA_M is always 64 for hopper 
-  float acc[WGMMA_N / 2];
+  float acc[WGMMA_N / 2] = {};
   
   // perform TMA load
   // tma load is async, so we need some barriers so we can properly
