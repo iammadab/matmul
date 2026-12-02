@@ -19,28 +19,39 @@ profile_image = (
 benchmark_image = benchmark_image.add_local_dir(".", remote_path="/root/matmul")
 profile_image = profile_image.add_local_dir(".", remote_path="/root/matmul")
 
+TARGETS = {
+    "cublas": {
+        "sources": ["cublas.cu", "cublas_benchmark.cu"],
+        "gencode": "arch=compute_90a,code=sm_90a",
+        "profile_launch_skip": 3,
+    },
+    "kernel2": {
+        "sources": ["cublas.cu", "kernels/kernel2.cu"],
+        "gencode": "arch=compute_90a,code=sm_90a",
+        # Skip cuBLAS + Kernel 2 correctness launches and three warmups.
+        "profile_launch_skip": 5,
+    },
+}
 
-def build_cublas_benchmark():
+
+def build_benchmark(target: str) -> str:
+    config = TARGETS[target]
+    command = ["nvcc", "-std=c++17", f"-gencode={config['gencode']}"]
+    sources = ["/root/matmul/common.cu"]
+    sources.extend(f"/root/matmul/{source}" for source in config["sources"])
+    executable = f"/tmp/{target}_benchmark"
     subprocess.run(
-        [
-            "nvcc",
-            "-std=c++17",
-            "-arch=sm_90a",
-            "/root/matmul/common.cu",
-            "/root/matmul/cublas_benchmark.cu",
-            "-lcublas",
-            "-o",
-            "/tmp/cublas_benchmark",
-        ],
+        command + sources + ["-lcublas", "-lcuda", "-o", executable],
         check=True,
     )
+    return executable
 
 
 @app.function(image=benchmark_image, gpu="H100", timeout=1800)
-def benchmark_cublas_remote():
-    build_cublas_benchmark()
+def benchmark_remote(target: str):
+    executable = build_benchmark(target)
     result = subprocess.run(
-        ["/tmp/cublas_benchmark"],
+        [executable],
         check=True,
         capture_output=True,
         text=True,
@@ -49,8 +60,9 @@ def benchmark_cublas_remote():
 
 
 @app.function(image=profile_image, gpu="H100", timeout=1800)
-def profile_cublas_remote():
-    build_cublas_benchmark()
+def profile_remote(target: str):
+    executable = build_benchmark(target)
+    report_base = f"/tmp/{target}"
     subprocess.run(
         [
             "ncu",
@@ -61,17 +73,17 @@ def profile_cublas_remote():
             "--clock-control",
             "none",
             "--launch-skip",
-            "3",
+            str(TARGETS[target]["profile_launch_skip"]),
             "--launch-count",
             "1",
             "-f",
             "--export",
-            "/tmp/cublas",
-            "/tmp/cublas_benchmark",
+            report_base,
+            executable,
         ],
         check=True,
     )
-    reports = list(Path("/tmp").glob("cublas.ncu-rep*"))
+    reports = list(Path("/tmp").glob(f"{target}.ncu-rep*"))
     if len(reports) != 1:
         raise RuntimeError("expected one Nsight Compute report")
     return gzip.compress(reports[0].read_bytes())
@@ -85,7 +97,7 @@ def main(*args: str):
     elif len(args) == 2:
         operation, target = args
     else:
-        raise ValueError("usage: benchmark|profile cublas")
+        raise ValueError("usage: benchmark|profile cublas|kernel2")
 
     print(f"operation: {operation} {target}")
 
@@ -93,21 +105,22 @@ def main(*args: str):
     output_dir = Path("benchmarks")
     output_dir.mkdir(exist_ok=True)
 
-    if target != "cublas":
-        raise ValueError("only the cublas target is available currently")
+    if target not in TARGETS:
+        available = ", ".join(TARGETS)
+        raise ValueError(f"unknown target {target!r}; available targets: {available}")
 
     if operation == "benchmark":
-        output = benchmark_cublas_remote.remote()
-        output_path = output_dir / f"cublas-{timestamp}.txt"
+        output = benchmark_remote.remote(target)
+        output_path = output_dir / f"{target}-{timestamp}.txt"
         output_path.write_text(output)
         print(output, end="")
         print(f"saved benchmark output to {output_path}")
         return
 
     if operation == "profile":
-        compressed_report = profile_cublas_remote.remote()
+        compressed_report = profile_remote.remote(target)
         report = gzip.decompress(compressed_report)
-        report_path = (output_dir / f"cublas-{timestamp}.ncu-repz").resolve()
+        report_path = (output_dir / f"{target}-{timestamp}.ncu-repz").resolve()
         report_path.write_bytes(report)
         ncu_ui = shutil.which("ncu-ui")
         if ncu_ui is None:

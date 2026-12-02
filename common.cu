@@ -1,15 +1,14 @@
 #include "common.cuh"
 
 static inline float benchmark(MatmulLauncher launch, int M, int N, int K,
-                              float alpha, float beta, const half *A,
-                              const half *B, half *C, int warmup_count,
-                              int repeat_count, half *C_h,
+                              const half *A, const half *B, half *C,
+                              int warmup_count, int repeat_count, half *C_h,
                               size_t bytes_c) {
   int i;
   cudaEvent_t start, stop;
 
   for (i = 0; i < warmup_count; ++i) {
-    launch(M, N, K, alpha, beta, A, B, C);
+    launch(M, N, K, A, B, C);
   }
   CHECK_ERR(cudaGetLastError());
   CHECK_ERR(cudaDeviceSynchronize());
@@ -18,7 +17,7 @@ static inline float benchmark(MatmulLauncher launch, int M, int N, int K,
   CHECK_ERR(cudaEventCreate(&stop));
   CHECK_ERR(cudaEventRecord(start));
   for (i = 0; i < repeat_count; ++i) {
-    launch(M, N, K, alpha, beta, A, B, C);
+    launch(M, N, K, A, B, C);
   }
   CHECK_ERR(cudaEventRecord(stop));
   CHECK_ERR(cudaEventSynchronize(stop));
@@ -43,8 +42,6 @@ int run_benchmark(MatmulLauncher launch) {
   const int M = 4096;
   const int N = M;
   const int K = M;
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
   const size_t size_a = (size_t) M * K;
   const size_t size_b = (size_t) K * N;
   const size_t size_c = (size_t) M * N;
@@ -70,8 +67,8 @@ int run_benchmark(MatmulLauncher launch) {
   CHECK_ERR(cudaMemcpy(B_d, B_h, bytes_b, cudaMemcpyHostToDevice));
 
   const float milliseconds = benchmark(
-      launch, M, N, K, alpha, beta, A_d, B_d, C_d, warmup_count,
-      repeat_count, C_h, bytes_c);
+      launch, M, N, K, A_d, B_d, C_d, warmup_count, repeat_count, C_h,
+      bytes_c);
   print_performance("kernel", milliseconds, M, N, K);
 
   CHECK_ERR(cudaFree(A_d));
@@ -87,8 +84,6 @@ int run_correctness(MatmulLauncher reference, MatmulLauncher target) {
   const int M = 4096;
   const int N = M;
   const int K = M;
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
   const size_t size_a = (size_t) M * K;
   const size_t size_b = (size_t) K * N;
   const size_t size_c = (size_t) M * N;
@@ -112,12 +107,12 @@ int run_correctness(MatmulLauncher reference, MatmulLauncher target) {
   CHECK_ERR(cudaMemcpy(A_d, A_h, bytes_a, cudaMemcpyHostToDevice));
   CHECK_ERR(cudaMemcpy(B_d, B_h, bytes_b, cudaMemcpyHostToDevice));
 
-  reference(M, N, K, alpha, beta, A_d, B_d, C_d);
+  reference(M, N, K, A_d, B_d, C_d);
   CHECK_ERR(cudaGetLastError());
   CHECK_ERR(cudaDeviceSynchronize());
   CHECK_ERR(cudaMemcpy(C_reference_h, C_d, bytes_c, cudaMemcpyDeviceToHost));
 
-  target(M, N, K, alpha, beta, A_d, B_d, C_d);
+  target(M, N, K, A_d, B_d, C_d);
   CHECK_ERR(cudaGetLastError());
   CHECK_ERR(cudaDeviceSynchronize());
   CHECK_ERR(cudaMemcpy(C_target_h, C_d, bytes_c, cudaMemcpyDeviceToHost));
