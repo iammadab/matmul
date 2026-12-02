@@ -1,7 +1,10 @@
 #include "../common.cuh"
 #include <cuda.h>
+#include <cuda/barrier>
+#include <utility>
 
-using barrier = cuda::barrier<cuda::thread::thread_scope_block>;
+using barrier = cuda::barrier<cuda::thread_scope_block>;
+namespace cde = cuda::device::experimental;
 
 // TMA tile dimensions
 constexpr int BM = 64;
@@ -55,8 +58,8 @@ __global__ void kernel2(
     half *C) {
 
   // define the shared memory space for A and B
-  __shared__ half sA[BM * BK];
-  __shared__ half sB[BK * BN];
+  __shared__ alignas(128) half sA[BM * BK];
+  __shared__ alignas(128) half sB[BK * BN];
 
   // initialize result accumulators for each thread
   // i.e (WGMMA_M * WGMMA_N) / 128 == WGMMA_N / 2
@@ -64,14 +67,16 @@ __global__ void kernel2(
   float acc[WGMMA_N / 2] = {};
   
   // define synchronization barriers for A and B shared memory load
+  #pragma nv_diag_suppress static_var_with_dynamic_init
   __shared__ barrier loadA;
   __shared__ barrier loadB;
 
-  // initialize the barriers
+  // Every thread participates in each barrier phase. Thread 0 also tracks
+  // completion of the corresponding asynchronous TMA transfer.
   if (threadIdx.x == 0) {
-    init(&loadA, 1);
-    init(&loadB, 1);
-    cuda::device::experimental::fence_proxy_async_shared_cta();
+    init(&loadA, blockDim.x);
+    init(&loadB, blockDim.x);
+    cde::fence_proxy_async_shared_cta();
   }
   __syncthreads();
 
@@ -85,17 +90,24 @@ __global__ void kernel2(
   const int tile_n = blockIdx.x;
 
   for (int phase = 0; phase < no_block_k_dim; phase++) {
-    if (threadIdx.x == 0) {
-      // initiate the tma loads for A and B
-      cuda::device::experimental::cp_async_tensor_2d_global_to_sharred(&sA[0], AMap, phase * BK, tile_m * BM, loadA);
-      barrier::arrival_token aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
-      cuda::device::experimental::cp_async_tensor_2d_global_to_sharred(&sB[0], BMap, tile_n * BN, phase * BK, loadB);
-      barrier::arrival_token bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
+    barrier::arrival_token aToken;
+    barrier::arrival_token bToken;
 
-      // wait
-      loadA.wait(std::move(aToken));
-      loadB.wait(std::move(nToken));
+    if (threadIdx.x == 0) {
+      cde::cp_async_bulk_tensor_2d_global_to_shared(
+          sA, &AMap, phase * BK, tile_m * BM, loadA);
+      aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
+
+      cde::cp_async_bulk_tensor_2d_global_to_shared(
+          sB, &BMap, tile_n * BN, phase * BK, loadB);
+      bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
+    } else {
+      aToken = loadA.arrive();
+      bToken = loadB.arrive();
     }
+
+    loadB.wait(std::move(bToken));
+    loadA.wait(std::move(aToken));
 
     __syncthreads();
 
