@@ -68,17 +68,41 @@ __global__ void kernel2(
   __shared__ barrier loadB;
 
   // initialize the barriers
-  if (threadId.x == 0){ 
+  if (threadIdx.x == 0) {
     init(&loadA, 1);
     init(&loadB, 1);
     cuda::device::experimental::fence_proxy_async_shared_cta();
   }
   __syncthreads();
 
-  
-  // sync
-  // trigger wgmma, first time no accumulate, but subsequent accumulate
-  // at final point do the epilogue writing in a coalesced manner
+  // now we need to trigger the tma loads and process
+  // this will need to be done one 64 x 64 tile at a time
+  // there will be a set number of blocks needed and this will
+  // be based on M and N
+  int no_block_k_dim = (K + BK - 1) / BK;
+
+  const int tile_m = blockIdx.y;
+  const int tile_n = blockIdx.x;
+
+  for (int phase = 0; phase < no_block_k_dim; phase++) {
+    if (threadIdx.x == 0) {
+      // initiate the tma loads for A and B
+      cuda::device::experimental::cp_async_tensor_2d_global_to_sharred(&sA[0], AMap, phase * BK, tile_m * BM, loadA);
+      barrier::arrival_token aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
+      cuda::device::experimental::cp_async_tensor_2d_global_to_sharred(&sB[0], BMap, tile_n * BN, phase * BK, loadB);
+      barrier::arrival_token bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
+
+      // wait
+      loadA.wait(std::move(aToken));
+      loadB.wait(std::move(nToken));
+    }
+
+    __syncthreads();
+
+    // do the wgmma computation
+  }
+
+  // write to global memory (think about how to make it coalesced)
 
   /*
   *
@@ -148,7 +172,7 @@ static void launch_kernel2(int M, int N, int K, const half *A, const half *B, ha
 
   // launch configuration
   
-  // block dimension: 1D with 128 threads
+  // Each CTA uses one 128-thread warpgroup.
   // 4 warps in a warpgroup, 32 threads each
   constexpr int THREADS_PER_BLOCK = 128;
 
@@ -157,7 +181,8 @@ static void launch_kernel2(int M, int N, int K, const half *A, const half *B, ha
   const int n_tiles = (N + BN - 1) / BN;
 
   // launch the kernel
-  kernel2<<<m_tiles * n_tiles, THREADS_PER_BLOCK>>>(M, N, K, AMap, BMap, C);
+  const dim3 grid(n_tiles, m_tiles);
+  kernel2<<<grid, THREADS_PER_BLOCK>>>(M, N, K, AMap, BMap, C);
   CHECK_ERR(cudaGetLastError());
 }
 
