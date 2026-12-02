@@ -1,6 +1,8 @@
 #include "../common.cuh"
 #include <cuda.h>
 
+using barrier = cuda::barrier<cuda::thread::thread_scope_block>;
+
 // TMA tile dimensions
 constexpr int BM = 64;
 constexpr int BN = 64;
@@ -52,16 +54,6 @@ __global__ void kernel2(
     const __grid_constant__ CUtensorMap BMap,
     half *C) {
 
-  // okay now we have the tensor maps, that the tma can use
-  // this is going to be done by a thread, the thread is going to belong to a block of 128 threads
-  // we need that block to load fragements of A and B to shared memory
-  // only one thread will be responsible for that, so we can use thread 0 or elect_sync
-  // synchronize all the threads
-  // then we trigger 4 wgmma calls
-  // repeat until the 64 x 64 tile is done
-  // write epilogue
-
-
   // define the shared memory space for A and B
   __shared__ half sA[BM * BK];
   __shared__ half sB[BK * BN];
@@ -71,9 +63,18 @@ __global__ void kernel2(
   // since WGMMA_M is always 64 for hopper 
   float acc[WGMMA_N / 2] = {};
   
-  // perform TMA load
-  // tma load is async, so we need some barriers so we can properly
-  // synchronize
+  // define synchronization barriers for A and B shared memory load
+  __shared__ barrier loadA;
+  __shared__ barrier loadB;
+
+  // initialize the barriers
+  if (threadId.x == 0){ 
+    init(&loadA, 1);
+    init(&loadB, 1);
+    cuda::device::experimental::fence_proxy_async_shared_cta();
+  }
+  __syncthreads();
+
   
   // sync
   // trigger wgmma, first time no accumulate, but subsequent accumulate
@@ -89,7 +90,6 @@ __global__ void kernel2(
       - we need to issue 4 wgmma instructions of shape (64 x 16)
         - WGMMA
           - to do this we need the shared_mem_descriptor
-
     - functions
       - tensor_map creation function
       - shared_mem descriptor function
