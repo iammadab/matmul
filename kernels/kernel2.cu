@@ -71,11 +71,11 @@ __global__ void kernel2(
   __shared__ barrier loadA;
   __shared__ barrier loadB;
 
-  // Every thread participates in each barrier phase. Thread 0 also tracks
-  // completion of the corresponding asynchronous TMA transfer.
+  // Only thread 0 participates in the TMA barriers; the CTA-wide sync below
+  // releases the remaining threads once both transfers have completed.
   if (threadIdx.x == 0) {
-    init(&loadA, blockDim.x);
-    init(&loadB, blockDim.x);
+    init(&loadA, 1);
+    init(&loadB, 1);
     cde::fence_proxy_async_shared_cta();
   }
   __syncthreads();
@@ -90,25 +90,21 @@ __global__ void kernel2(
   const int tile_n = blockIdx.x;
 
   for (int phase = 0; phase < no_block_k_dim; phase++) {
-    barrier::arrival_token aToken;
-    barrier::arrival_token bToken;
-
     if (threadIdx.x == 0) {
       cde::cp_async_bulk_tensor_2d_global_to_shared(
           sA, &AMap, phase * BK, tile_m * BM, loadA);
-      aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
+      auto aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
 
       cde::cp_async_bulk_tensor_2d_global_to_shared(
           sB, &BMap, tile_n * BN, phase * BK, loadB);
-      bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
-    } else {
-      aToken = loadA.arrive();
-      bToken = loadB.arrive();
+      auto bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
+
+      loadA.wait(std::move(aToken));
+      loadB.wait(std::move(bToken));
     }
 
-    loadB.wait(std::move(bToken));
-    loadA.wait(std::move(aToken));
-
+    // Wait until thread 0 has observed both TMA completions before any thread
+    // consumes the shared-memory tiles.
     __syncthreads();
 
     // do the wgmma computation
