@@ -1,12 +1,73 @@
 #include "../common.cuh"
 #include <cuda.h>
 
+// TMA tile dimensions
+constexpr int BM = 64;
+constexpr int BN = 64;
+constexpr int BK = 64;
+
+// WGMMA tile dimensions
+constexpr int WGMMA_M = 64;
+constexpr int WGMMA_N = 64;
+constexpr int WGMMA_K = 16;
+
+__device__ uint64_t shared_mem_descriptor(half* ptr) {
+  // convert the generic cuda point to its shared memory address representation
+  // omit the low 4 bits
+  uint32_t addr_offset = __cvta_generic_to_shared(ptr) >> 4; 
+
+  uint64_t descriptor = 0;
+  descriptor |= addr_offset & 0x3fff;
+  descriptor |= (uint32_t)16 << 16;
+  descriptor |= (uint64_t)1024 << 32;
+  descriptor |= 1llu << 62;
+
+  return descriptor;
+}
+
+__device__ void wgmma(float* acc, half* sA, half* sB, int scale_d) {
+  // what will this require as input?
+  // the instruction
+  // wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16
+  //  d, desc_a, desc_b, scale_d, scale_a, scale_b, trans_a, trans_b
+  //
+  // here is where I'd pass the 32 registers
+  // need a way to create the descriptors for A and B
+  // scale_d this will be based on a bool
+}
+
 __global__ void kernel2(
     int M, int N, int K,
     const __grid_constant__ CUtensorMap AMap,
     const __grid_constant__ CUtensorMap BMap,
     half *C) {
-  // TODO
+
+  // okay now we have the tensor maps, that the tma can use
+  // this is going to be done by a thread, the thread is going to belong to a block of 128 threads
+  // we need that block to load fragements of A and B to shared memory
+  // only one thread will be responsible for that, so we can use thread 0 or elect_sync
+  // synchronize all the threads
+  // then we trigger 4 wgmma calls
+  // repeat until the 64 x 64 tile is done
+  // write epilogue
+
+
+  // define the shared memory space for A and B
+  __shared__ half sA[BM * BK];
+  __shared__ half sB[BK * BN];
+
+  // initialize result accumulators for each thread
+  // i.e (WGMMA_M * WGMMA_N) / 128 == WGMMA_N / 2
+  // since WGMMA_M is always 64 for hopper 
+  float acc[WGMMA_N / 2];
+  
+  // perform TMA load
+  // tma load is async, so we need some barriers so we can properly
+  // synchronize
+  
+  // sync
+  // trigger wgmma, first time no accumulate, but subsequent accumulate
+  // at final point do the epilogue writing in a coalesced manner
 
   /*
   *
@@ -70,11 +131,6 @@ CUtensorMap make_tmap(const half *addr, cuuint64_t globalM, cuuint64_t globalN, 
 }
 
 static void launch_kernel2(int M, int N, int K, const half *A, const half *B, half *C) {
-  // TMA tile dimensions
-  constexpr cuuint32_t BM = 64;
-  constexpr cuuint32_t BK = 64;
-  constexpr cuuint32_t BN = 64;
-
   // create a tensor map
   CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
   // create b tensor map
