@@ -23,8 +23,8 @@ __device__ uint64_t shared_mem_descriptor(half* ptr) {
 
   uint64_t descriptor = 0;
   descriptor |= addr_offset & 0x3fff;
-  descriptor |= (uint32_t)16 << 16;
-  descriptor |= (uint64_t)1024 << 32;
+  descriptor |= (uint64_t)(16 >> 4) << 16;
+  descriptor |= (uint64_t)(1024 >> 4) << 32;
   descriptor |= 1llu << 62;
 
   return descriptor;
@@ -38,7 +38,7 @@ __device__ __forceinline__ void wgmma(float (&d)[32], uint64_t desc_a,
       "%8, %9, %10, %11, %12, %13, %14, %15, "
       "%16, %17, %18, %19, %20, %21, %22, %23, "
       "%24, %25, %26, %27, %28, %29, %30, %31}, "
-      "%32, %33, 1, 1, 1, 0, 0;"
+      "%32, %33, 1, 1, 1, 0, 1;"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
         "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
         "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]),
@@ -115,7 +115,7 @@ __global__ void kernel2(
 
     for (int offset = 0; offset < 4; offset++) {
       uint64_t desc_a = shared_mem_descriptor(&sA[offset * WGMMA_K]);
-      uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K]);
+      uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K * BN]);
       wgmma(acc, desc_a, desc_b);
     }
     
