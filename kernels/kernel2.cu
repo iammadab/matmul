@@ -130,12 +130,6 @@ __global__ void kernel2(
   int warp_id = tid / 32;
   int lane_id = tid % 32;
 
-  // need to also compute the C block that this thread is responsible for
-  // how do I compute this? 
-  // each block has an x and y co-ordinate
-  // so we should be able to index based on that
-  // I need to make the code more roboust to the size of the output tile
-
   for(int reg_id = 0; reg_id < 32; reg_id++) {
     int row = 16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
     int col = (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
