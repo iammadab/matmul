@@ -123,31 +123,30 @@ __global__ void kernel2(
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
   }
 
-  // write to global memory (think about how to make it coalesced)
-  // epilogue
 
-  /*
-  *
-  * - Implementation Breakdown
-    - process
-      - we need to move 64 x 64 tiles from global memory to shared memory (swizzled 128B)
-        - TMA
-          - to do TMA we need the tensorMap for A and B
-      - we need to issue 4 wgmma instructions of shape (64 x 16)
-        - WGMMA
-          - to do this we need the shared_mem_descriptor
-    - functions
-      - tensor_map creation function
-      - shared_mem descriptor function
+  // write accumulator values to global memory
 
-    - threads perspective
-      - one warpgroup takes a 64 x 64 output tile of C
-      - in that warp group one thread is responsible for the TMA load (e.g. thread_0, or elect_sync)
-      - then all threads in that warp group participate in the wgmma compute
-      - when the entire 64x64 output tile is computed, we do the epilogue
-  *
-  *
-  */
+  int tid = threadIdx.x;
+  int warp_id = tid / 32;
+  int lane_id = tid % 32;
+
+  // need to also compute the C block that this thread is responsible for
+  // how do I compute this? 
+  // each block has an x and y co-ordinate
+  // so we should be able to index based on that
+  // I need to make the code more roboust to the size of the output tile
+
+  for(int reg_id = 0; reg_id < 32; reg_id++) {
+    int row = 16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
+    int col = (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
+
+    int c_row = blockIdx.y * BM + row;
+    int c_col = blockIdx.x * BN + col;
+
+    if (c_row < M && c_col < N) {
+      C[c_row * N + c_col] = acc[reg_id];
+    }
+  }
 }
 
 CUtensorMap make_tmap(const half *addr, cuuint64_t globalM, cuuint64_t globalN, cuuint32_t tileM, cuuint32_t tileN) {
