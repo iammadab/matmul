@@ -80,15 +80,18 @@ __global__ void kernel2(
   }
   __syncthreads();
 
-  // now we need to trigger the tma loads and process
+  // now we need to trigger the tma loads and process the loaded tiles
   // this will need to be done one 64 x 64 tile at a time
   // there will be a set number of blocks needed and this will
   // be based on M and N
   int no_block_k_dim = (K + BK - 1) / BK;
 
+  // using 2D block tiling
   const int tile_m = blockIdx.y;
   const int tile_n = blockIdx.x;
 
+
+  // load and perform the wgmma computation
   for (int phase = 0; phase < no_block_k_dim; phase++) {
     if (threadIdx.x == 0) {
       cde::cp_async_bulk_tensor_2d_global_to_shared(
@@ -107,10 +110,21 @@ __global__ void kernel2(
     // consumes the shared-memory tiles.
     __syncthreads();
 
-    // do the wgmma computation
+    // wgmma computation
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+
+    for (int offset = 0; offset < 4; offset++) {
+      uint64_t desc_a = shared_mem_descriptor(&sA[offset * WGMMA_K]);
+      uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K]);
+      wgmma(acc, desc_a, desc_b);
+    }
+    
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
   }
 
   // write to global memory (think about how to make it coalesced)
+  // epilogue
 
   /*
   *
