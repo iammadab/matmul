@@ -62,7 +62,7 @@ __global__ void kernel3(
       auto aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
       
       // trigger the async TMA load for B
-      cde::cp_async_bulk_tensor_2d_global_to_shared(sB, &BMap, tile_n * BN, phase * BK, loadB);
+      cde::cp_async_bulk_tensor_2d_global_to_shared(sB, &BMap, phase * BK, tile_n * BN, loadB);
       auto bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
 
       // block on the TMA load
@@ -88,10 +88,9 @@ __global__ void kernel3(
       // for each M tile we perform the wgmma computation
       for (int offset = 0; offset < no_wgmma_tiles; offset++) {
         uint64_t desc_a = shared_mem_descriptor(
-            &sA[m_tile * WGMMA_M * BK + offset * WGMMA_K], BK, BN,
-            /*operand_a=*/true);
+            &sA[m_tile * WGMMA_M * BK + offset * WGMMA_K], BK);
         uint64_t desc_b = shared_mem_descriptor(
-            &sB[offset * WGMMA_K * BN], BK, BN, /*operand_a=*/false);
+            &sB[offset * WGMMA_K], BK);
         wgmma128(acc[m_tile], desc_a, desc_b);
       }
     }
@@ -129,7 +128,8 @@ static void launch_kernel3(int M, int N, int K, const half *A, const half *B,
   // create tensor map A
   CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
   // create tensor map B
-  CUtensorMap BMap = make_tmap(B, K, N, BK, BN);
+  // B is column-major [K, N], so K is the contiguous/inner dimension.
+  CUtensorMap BMap = make_tmap(B, N, K, BN, BK);
 
   // launch configuration
 

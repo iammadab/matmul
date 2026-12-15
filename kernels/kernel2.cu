@@ -66,7 +66,7 @@ __global__ void kernel2(
       auto aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
 
       cde::cp_async_bulk_tensor_2d_global_to_shared(
-          sB, &BMap, tile_n * BN, phase * BK, loadB);
+          sB, &BMap, phase * BK, tile_n * BN, loadB);
       auto bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
 
       loadA.wait(std::move(aToken));
@@ -82,9 +82,9 @@ __global__ void kernel2(
 
     for (int offset = 0; offset < 4; offset++) {
       uint64_t desc_a = shared_mem_descriptor(
-          &sA[offset * WGMMA_K], BK, BN, /*operand_a=*/true);
+          &sA[offset * WGMMA_K], BK);
       uint64_t desc_b = shared_mem_descriptor(
-          &sB[offset * WGMMA_K * BN], BK, BN, /*operand_a=*/false);
+          &sB[offset * WGMMA_K], BK);
       wgmma64(acc, desc_a, desc_b);
     }
     
@@ -116,7 +116,8 @@ static void launch_kernel2(int M, int N, int K, const half *A, const half *B, ha
   // create a tensor map
   CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
   // create b tensor map
-  CUtensorMap BMap = make_tmap(B, K, N, BK, BN);
+  // B is column-major [K, N], so K is the contiguous/inner dimension.
+  CUtensorMap BMap = make_tmap(B, N, K, BN, BK);
 
   // launch configuration
   

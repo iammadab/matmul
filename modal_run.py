@@ -58,10 +58,16 @@ def benchmark_remote(target: str):
     executable = build_benchmark(target)
     result = subprocess.run(
         [executable],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"{target} exited with status {result.returncode}\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
     return result.stdout
 
 

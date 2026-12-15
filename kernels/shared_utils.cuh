@@ -10,22 +10,19 @@
 // TODO: refactor this function once better understanding of LBO and SBO has been 
 // achieved 
 //
-// Build a WGMMA shared-memory descriptor for the FP16 row-major tiles used by
-// these kernels. `ptr` is already offset to the WGMMA K-slice being consumed.
-// Pass the TMA tile's K and N dimensions and whether this is operand A or B.
-__device__ inline uint64_t shared_mem_descriptor(half *ptr, int tile_k,
-                                                 int tile_n, bool operand_a) {
+// Build a WGMMA shared-memory descriptor for an FP16 tile. `ptr` is already
+// offset to the WGMMA K-slice being consumed.
+// These kernels use K-major tiles with 128-byte shared-memory swizzling.
+__device__ inline uint64_t shared_mem_descriptor(half *ptr, int tile_k) {
   constexpr int ELEMENT_BYTES = sizeof(half);
   constexpr int SWIZZLE_BYTES = 128;
 
-  // With 128-byte swizzling, FP16 is viewed in 16-byte (8-element) units.
-  // The leading offset is one such unit. The stride offset moves between
-  // groups of eight rows in the major dimension: M rows for K-major A, and
-  // N rows for N-major B. Each row spans tile_k or tile_n FP16 elements.
+  // FP16 elements are viewed in 16-byte (8-element) units. For K-major
+  // tiles, the leading offset is one such unit and the stride offset advances
+  // across eight M/N rows, each containing tile_k contiguous K elements.
   const uint32_t leading_byte_offset = 16;
-  const uint32_t major_row_width = operand_a ? tile_k : tile_n;
   const uint32_t stride_byte_offset =
-      8 * major_row_width * ELEMENT_BYTES;
+      8 * tile_k * ELEMENT_BYTES;
 
   // WGMMA stores these offsets in 16-byte units (the low four bits are
   // implicit), so encode each byte offset by shifting right four bits.
@@ -82,7 +79,11 @@ inline CUtensorMap make_tmap(const half *addr, cuuint64_t globalM,
   if (tmap_result != CUDA_SUCCESS) {
     const char *error_string = nullptr;
     cuGetErrorString(tmap_result, &error_string);
-    fprintf(stderr, "cuTensorMapEncodeTiled failed: %s (%d)\n",
+    fprintf(stderr,
+            "cuTensorMapEncodeTiled failed for global [%llu, %llu], "
+            "tile [%u, %u]: %s (%d)\n",
+            static_cast<unsigned long long>(globalM),
+            static_cast<unsigned long long>(globalN), tileM, tileN,
             error_string != nullptr ? error_string : "unknown error",
             static_cast<int>(tmap_result));
     exit(EXIT_FAILURE);
