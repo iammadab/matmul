@@ -22,11 +22,11 @@ void launch_cublas(int M, int N, int K, const half *A, const half *B,
 
   CUBLAS_CHECK(cublasGemmEx(
       handle,
-      CUBLAS_OP_N,
+      CUBLAS_OP_T,
       CUBLAS_OP_N,
       N, M, K,
       &alpha,
-      B, CUDA_R_16F, N,
+      B, CUDA_R_16F, K,
       A, CUDA_R_16F, K,
       &beta,
       C, CUDA_R_16F, N,

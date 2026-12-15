@@ -1,4 +1,6 @@
 #include "../common.cuh"
+#include "shared_utils.cuh"
+#include "wgmma.cuh"
 #include <cuda.h>
 #include <cuda/barrier>
 #include <utility>
@@ -15,41 +17,6 @@ constexpr int BK = 64;
 constexpr int WGMMA_M = 64;
 constexpr int WGMMA_N = 64;
 constexpr int WGMMA_K = 16;
-
-__device__ uint64_t shared_mem_descriptor(half* ptr) {
-  // convert the generic cuda point to its shared memory address representation
-  // omit the low 4 bits
-  uint32_t addr_offset = __cvta_generic_to_shared(ptr) >> 4; 
-
-  uint64_t descriptor = 0;
-  descriptor |= addr_offset & 0x3fff;
-  descriptor |= (uint64_t)(16 >> 4) << 16;
-  descriptor |= (uint64_t)(1024 >> 4) << 32;
-  descriptor |= 1llu << 62;
-
-  return descriptor;
-}
-
-__device__ __forceinline__ void wgmma(float (&d)[32], uint64_t desc_a,
-                                      uint64_t desc_b) {
-  asm volatile(
-      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
-      "{%0, %1, %2, %3, %4, %5, %6, %7, "
-      "%8, %9, %10, %11, %12, %13, %14, %15, "
-      "%16, %17, %18, %19, %20, %21, %22, %23, "
-      "%24, %25, %26, %27, %28, %29, %30, %31}, "
-      "%32, %33, 1, 1, 1, 0, 1;"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
-        "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
-        "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]),
-        "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-        "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
-        "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-        "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
-        "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-      : "l"(desc_a), "l"(desc_b)
-  );
-}
 
 __global__ void kernel2(
     int M, int N, int K,
@@ -99,7 +66,7 @@ __global__ void kernel2(
       auto aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
 
       cde::cp_async_bulk_tensor_2d_global_to_shared(
-          sB, &BMap, tile_n * BN, phase * BK, loadB);
+          sB, &BMap, phase * BK, tile_n * BN, loadB);
       auto bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
 
       loadA.wait(std::move(aToken));
@@ -114,9 +81,11 @@ __global__ void kernel2(
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 
     for (int offset = 0; offset < 4; offset++) {
-      uint64_t desc_a = shared_mem_descriptor(&sA[offset * WGMMA_K]);
-      uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K * BN]);
-      wgmma(acc, desc_a, desc_b);
+      uint64_t desc_a = shared_mem_descriptor(
+          &sA[offset * WGMMA_K], BK);
+      uint64_t desc_b = shared_mem_descriptor(
+          &sB[offset * WGMMA_K], BK);
+      wgmma64(acc, desc_a, desc_b);
     }
     
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
@@ -143,47 +112,12 @@ __global__ void kernel2(
   }
 }
 
-CUtensorMap make_tmap(const half *addr, cuuint64_t globalM, cuuint64_t globalN, cuuint32_t tileM, cuuint32_t tileN) {
-  CUtensorMap TMap{};
-
-  const cuuint64_t globalDim[2] = {globalN, globalM};
-  const cuuint64_t globalStrides[1] = {globalN * sizeof(half)};
-  const cuuint32_t boxDim[2] = {tileN, tileM};
-  const cuuint32_t elementStrides[2] = {1, 1};
-
-  const CUresult tmap_result = cuTensorMapEncodeTiled(
-    &TMap,
-    CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-    2,
-    const_cast<half *>(addr),
-    globalDim,
-    globalStrides,
-    boxDim,
-    elementStrides,
-    CU_TENSOR_MAP_INTERLEAVE_NONE,
-    // For FP16, a 64-element contiguous tile row is 128 bytes.
-    CU_TENSOR_MAP_SWIZZLE_128B,
-    CU_TENSOR_MAP_L2_PROMOTION_NONE,
-    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
-  );
-
-  if (tmap_result != CUDA_SUCCESS) {
-    const char *error_string = nullptr;
-    cuGetErrorString(tmap_result, &error_string);
-    fprintf(stderr, "cuTensorMapEncodeTiled failed: %s (%d)\n",
-            error_string != nullptr ? error_string : "unknown error",
-            static_cast<int>(tmap_result));
-    exit(EXIT_FAILURE);
-  }
-
-  return TMap;
-}
-
 static void launch_kernel2(int M, int N, int K, const half *A, const half *B, half *C) {
   // create a tensor map
   CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
   // create b tensor map
-  CUtensorMap BMap = make_tmap(B, K, N, BK, BN);
+  // B is column-major [K, N], so K is the contiguous/inner dimension.
+  CUtensorMap BMap = make_tmap(B, N, K, BN, BK);
 
   // launch configuration
   

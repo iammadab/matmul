@@ -31,6 +31,12 @@ TARGETS = {
         # Skip cuBLAS + Kernel 2 correctness launches and three warmups.
         "profile_launch_skip": 5,
     },
+    "kernel3": {
+        "sources": ["cublas.cu", "kernels/kernel3.cu"],
+        "gencode": "arch=compute_90a,code=sm_90a",
+        # Skip cuBLAS + Kernel 3 correctness launches and three warmups.
+        "profile_launch_skip": 5,
+    },
 }
 
 
@@ -52,10 +58,16 @@ def benchmark_remote(target: str):
     executable = build_benchmark(target)
     result = subprocess.run(
         [executable],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"{target} exited with status {result.returncode}\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
     return result.stdout
 
 
@@ -97,7 +109,7 @@ def main(*args: str):
     elif len(args) == 2:
         operation, target = args
     else:
-        raise ValueError("usage: benchmark|profile cublas|kernel2")
+        raise ValueError("usage: benchmark|profile cublas|kernel2|kernel3")
 
     print(f"operation: {operation} {target}")
 
