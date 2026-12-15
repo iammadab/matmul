@@ -1,7 +1,10 @@
 #include "../common.cuh"
 #include "shared_utils.cuh"
+#include "wgmma.cuh"
 #include <cuda.h>
+#include <cuda/barrier>
 #include <cuda_runtime.h>
+#include <utility>
 
 using barrier = cuda::barrier<cuda::thread_scope_block>;
 namespace cde = cuda::device::experimental;
@@ -56,11 +59,11 @@ __global__ void kernel3(
     if (threadIdx.x == 0) {
       // trigger the async TMA load for A
       cde::cp_async_bulk_tensor_2d_global_to_shared(sA, &AMap, phase * BK, tile_m * BM, loadA);
-      auto aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeOf(sA));
+      auto aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeof(sA));
       
       // trigger the async TMA load for B
       cde::cp_async_bulk_tensor_2d_global_to_shared(sB, &BMap, tile_n * BN, phase * BK, loadB);
-      auto aToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeOf(sB));
+      auto bToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeof(sB));
 
       // block on the TMA load
       // (this is not good because we don't take advantage of the async nature)
