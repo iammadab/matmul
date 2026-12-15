@@ -1,4 +1,17 @@
 #include "../common.cuh"
+#include "shared_utils.cuh"
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+// TMA tile dimensions
+constexpr int BM = 128;
+constexpr int BN = 128;
+constexpr int BK = 64;
+
+// WGMMA tile dimensions
+constexpr int WGMMA_M = 64;
+constexpr int WGMMA_N = BN;
+constexpr int WGMMA_K = 16;
 
 // this follows exactly the same format that kernel2 follows
 // I'd outline the steps and then see what can be extracted into a generic / common file
@@ -20,7 +33,25 @@
 
 static void launch_kernel3(int M, int N, int K, const half *A, const half *B,
                            half *C) {
-  // TODO: Implement the kernel and launch it here.
+  // create tensor map A
+  CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
+  // create tensor map B
+  CUtensorMap BMap = make_tmap(B, K, N, BK, BN);
+
+  // launch configuration
+
+  // Each CTA uses one 128-thread warpgroup
+  // 4 warps in a warpgroup, 32 threads each
+  constexpr int THREADS_PER_BLOCK = 128;
+
+  // grid dimension
+  const int m_tiles = (M + BM - 1) / BM;
+  const int n_tiles = (N + BN - 1) / BN;
+
+  // launch the kernel
+  const dim3 grid(n_tiles, m_tiles);
+  kernel3<<<grid, THREADS_PER_BLOCK>>>(M, N, K, AMap, BMap, C);
+  CHECK_ERR(cudaGetLastError());
 }
 
 int main(void) {
