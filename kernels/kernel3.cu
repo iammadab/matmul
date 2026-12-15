@@ -30,7 +30,7 @@ __global__ void kernel3(
   __shared__ alignas(128) half sB[BK * BN];
 
   // initialize result accumulators for each thead
-  float acc[WGMMA_N / 2] = {};
+  float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
 
   // define synchronization barriers for A and B shared memory load
   #pragma nv_diag_suppress static_var_with_dynamic_init
@@ -80,15 +80,24 @@ __global__ void kernel3(
     // determine the number of WGMMA computations
     int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
 
-    for (int offset = 0; offset < no_wgmma_tiles; offset++) {
-      uint64_t desc_a = shared_mem_descriptor(&sA[offset * WGMMA_K]);
-      uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K * BN]);
-      wgmma128(acc, desc_a, desc_b);
+    // our output tile is 128 x 128
+    // by the wgmma instruction we use is m64n128k16
+    // which computes a 64 x 128 output
+    // this means we also need to iterate on the M dimension
+    for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++) {
+      // for each M tile we perform the wgmma computation
+      for (int offset = 0; offset < no_wgmma_tiles; offset++) {
+        uint64_t desc_a = shared_mem_descriptor(&sA[m_tile * WGMMA_M * BK + offset * WGMMA_K]);
+        uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K * BN]);
+        wgmma128(acc[m_tile], desc_a, desc_b);
+      }
     }
 
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
   }
+
+  // write the accumulator values to global memory
 
 }
 
