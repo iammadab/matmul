@@ -101,6 +101,26 @@ __global__ void kernel3(
   }
 
   // write the accumulator values to global memory
+  const int tid = threadIdx.x;
+  const int warp_id = tid / 32;
+  const int lane_id = tid % 32;
+
+  for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++) {
+    for (int reg_id = 0; reg_id < WGMMA_N / 2; reg_id++) {
+      const int row =
+          16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
+      const int col =
+          (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
+
+      const int c_row =
+          blockIdx.y * BM + m_tile * WGMMA_M + row;
+      const int c_col = blockIdx.x * BN + col;
+
+      if (c_row < M && c_col < N) {
+        C[c_row * N + c_col] = __float2half(acc[m_tile][reg_id]);
+      }
+    }
+  }
 
 }
 
