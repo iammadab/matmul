@@ -7,16 +7,49 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-__device__ inline uint64_t shared_mem_descriptor(half *ptr) {
-  // Convert the generic CUDA pointer to its shared-memory address representation.
-  // Omit the low 4 bits.
-  uint32_t addr_offset = __cvta_generic_to_shared(ptr) >> 4;
+// TODO: refactor this function once better understanding of LBO and SBO has been 
+// achieved 
+//
+// Build a WGMMA shared-memory descriptor for the FP16 row-major tiles used by
+// these kernels. `ptr` is already offset to the WGMMA K-slice being consumed.
+// Pass the TMA tile's K and N dimensions and whether this is operand A or B.
+__device__ inline uint64_t shared_mem_descriptor(half *ptr, int tile_k,
+                                                 int tile_n, bool operand_a) {
+  constexpr int ELEMENT_BYTES = sizeof(half);
+  constexpr int SWIZZLE_BYTES = 128;
 
-  uint64_t descriptor = 0;
-  descriptor |= addr_offset & 0x3fff;
-  descriptor |= (uint64_t)(16 >> 4) << 16;
-  descriptor |= (uint64_t)(1024 >> 4) << 32;
-  descriptor |= 1llu << 62;
+  // With 128-byte swizzling, FP16 is viewed in 16-byte (8-element) units.
+  // The leading offset is one such unit. The stride offset moves between
+  // groups of eight rows in the major dimension: M rows for K-major A, and
+  // N rows for N-major B. Each row spans tile_k or tile_n FP16 elements.
+  const uint32_t leading_byte_offset = 16;
+  const uint32_t major_row_width = operand_a ? tile_k : tile_n;
+  const uint32_t stride_byte_offset =
+      8 * major_row_width * ELEMENT_BYTES;
+
+  // WGMMA stores these offsets in 16-byte units (the low four bits are
+  // implicit), so encode each byte offset by shifting right four bits.
+  const uint32_t shared_address = __cvta_generic_to_shared(ptr);
+  const uint64_t start_address = (shared_address >> 4) & 0x3fff;
+  const uint64_t leading_offset = (leading_byte_offset >> 4) & 0x3fff;
+  const uint64_t stride_offset = (stride_byte_offset >> 4) & 0x3fff;
+
+  // The base offset identifies where the 128-byte swizzle pattern starts
+  // within its 1024-byte repeating region.
+  const uint64_t base_offset =
+      (shared_address / SWIZZLE_BYTES) & 0x7;
+
+  // Assemble the documented WGMMA descriptor fields:
+  //   [13:0]  shared-memory start address, in 16-byte units
+  //   [29:16] leading-dimension byte offset, in 16-byte units
+  //   [45:32] stride-dimension byte offset, in 16-byte units
+  //   [51:49] 128-byte swizzle base offset
+  //   [63:62] 128-byte swizzle mode (encoding 1)
+  uint64_t descriptor = start_address;
+  descriptor |= leading_offset << 16;
+  descriptor |= stride_offset << 32;
+  descriptor |= base_offset << 49;
+  descriptor |= 1ull << 62;
 
   return descriptor;
 }

@@ -87,8 +87,11 @@ __global__ void kernel3(
     for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++) {
       // for each M tile we perform the wgmma computation
       for (int offset = 0; offset < no_wgmma_tiles; offset++) {
-        uint64_t desc_a = shared_mem_descriptor(&sA[m_tile * WGMMA_M * BK + offset * WGMMA_K]);
-        uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K * BN]);
+        uint64_t desc_a = shared_mem_descriptor(
+            &sA[m_tile * WGMMA_M * BK + offset * WGMMA_K], BK, BN,
+            /*operand_a=*/true);
+        uint64_t desc_b = shared_mem_descriptor(
+            &sB[offset * WGMMA_K * BN], BK, BN, /*operand_a=*/false);
         wgmma128(acc[m_tile], desc_a, desc_b);
       }
     }

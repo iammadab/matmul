@@ -81,8 +81,10 @@ __global__ void kernel2(
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 
     for (int offset = 0; offset < 4; offset++) {
-      uint64_t desc_a = shared_mem_descriptor(&sA[offset * WGMMA_K]);
-      uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K * BN]);
+      uint64_t desc_a = shared_mem_descriptor(
+          &sA[offset * WGMMA_K], BK, BN, /*operand_a=*/true);
+      uint64_t desc_b = shared_mem_descriptor(
+          &sB[offset * WGMMA_K * BN], BK, BN, /*operand_a=*/false);
       wgmma64(acc, desc_a, desc_b);
     }
     
