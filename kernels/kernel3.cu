@@ -3,6 +3,9 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+using barrier = cuda::barrier<cuda::thread_scope_block>;
+namespace cde = cuda::device::experimental;
+
 // TMA tile dimensions
 constexpr int BM = 128;
 constexpr int BN = 128;
@@ -13,23 +16,78 @@ constexpr int WGMMA_M = 64;
 constexpr int WGMMA_N = BN;
 constexpr int WGMMA_K = 16;
 
-// this follows exactly the same format that kernel2 follows
-// I'd outline the steps and then see what can be extracted into a generic / common file
-//
-// steps:
-// define the shared mem space for A and B
-// define the accumulator
-// setup barriers
-// loop over work tma block sizes for each warpgroup
-// perform the tma load (requires tensor map)
-// perform wgmma computation (required shared mem descriptor)
-// write the accumulator values to shared memory
-//
-// so I can move the tensor map creeator to a folder itself
-// then the wgmma functions to one
-// and the shared memory descriptor function to one
-// it also feels like I should be able to make the epilogue more descriptive
+__global__ void kernel3(
+    int M, int N, int K,
+    const __grid_constant__ CUtensorMap AMap,
+    const __grid_constant__ CUtensorMap BMap,
+    half *C) {
+  
+  // define the shared memory space for A and B
+  __shared__ alignas(128) half sA[BM * BK];
+  __shared__ alignas(128) half sB[BK * BN];
 
+  // initialize result accumulators for each thead
+  float acc[WGMMA_N / 2] = {};
+
+  // define synchronization barriers for A and B shared memory load
+  #pragma nv_diag_suppress static_var_with_dynamic_init
+  __shared__ barrier loadA;
+  __shared__ barrier loadB;
+
+  // only thread 0 participates in the TMA barriers;
+  // the CTA-wide sync releases the remaining threads once both transfers have completed.
+  if (threadIdx.x == 0) {
+    init(&loadA, 1);
+    init(&loadB, 1);
+    cde::fence_proxy_async_shared_cta();
+  }
+  __syncthreads();
+
+  // compute the number of blocks in the K dimension
+  // this determines the number of phases per output tile
+  int no_blocks_k_dim = (K + BK - 1) / BK;
+
+  // no of blocks in the M and N dimension
+  const int tile_m = blockIdx.y;
+  const int tile_n = blockIdx.x;
+
+  // use TMA to load, then perform the WGMMA computations
+  for (int phase = 0; phase < no_blocks_k_dim; phase++) {
+    if (threadIdx.x == 0) {
+      // trigger the async TMA load for A
+      cde::cp_async_bulk_tensor_2d_global_to_shared(sA, &AMap, phase * BK, tile_m * BM, loadA);
+      auto aToken = cuda::device::barrier_arrive_tx(loadA, 1, sizeOf(sA));
+      
+      // trigger the async TMA load for B
+      cde::cp_async_bulk_tensor_2d_global_to_shared(sB, &BMap, tile_n * BN, phase * BK, loadB);
+      auto aToken = cuda::device::barrier_arrive_tx(loadB, 1, sizeOf(sB));
+
+      // block on the TMA load
+      // (this is not good because we don't take advantage of the async nature)
+      loadA.wait(std::move(aToken));
+      loadB.wait(std::move(bToken));
+    }
+
+    // all other threads need to wait until thread 0 has observed both TMA completions
+    __syncthreads();
+
+    // now we perform the WGMMA computation
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+
+    // determine the number of WGMMA computations
+    int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
+
+    for (int offset = 0; offset < no_wgmma_tiles; offset++) {
+      uint64_t desc_a = shared_mem_descriptor(&sA[offset * WGMMA_K]);
+      uint64_t desc_b = shared_mem_descriptor(&sB[offset * WGMMA_K * BN]);
+      wgmma128(acc, desc_a, desc_b);
+    }
+
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+  }
+
+}
 
 static void launch_kernel3(int M, int N, int K, const half *A, const half *B,
                            half *C) {
