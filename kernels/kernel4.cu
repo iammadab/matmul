@@ -9,36 +9,6 @@
 using barrier = cuda::barrier<cuda::thread_scope_block>;
 namespace cde = cuda::device::experimental;
 
-// okay I need to understand the main idea behind this kernel
-// there is this big issue where we perform one tma load, then we compute and then repeat
-// but we could overlap them
-// I believe this kernel is trying to target that exact problem
-// thinking about it, how do we solve this problem
-// we are limited by the buffer size, we load (that takes up shared memory)
-// and then we compute (this frees up shared memory)
-// for something like this, it is important to know the relative speed on
-// loading from mmemory and computing
-// to be compute bound you want the latter to take longer, but I don't think
-// that might be possible. 
-//
-// it feels like he is missing an opportunity to do vectorized loads
-// the idea is to have some shared queue, then have a consumer and a producer
-// have the producer write to the queue, then the consumer reads from it. 
-// there needs to be some synchronization to get both of them to work together.
-//
-// so I need to determine my desired launch configuration
-// then determine the synchronization approach
-// that should mostly be enough to do this
-//
-// launch configurations
-// given that we really only need on thread to trigger a TMA
-// it feels weird that we need two warp groups, I'd try to get away with a single warp
-// and then 4 more for the consumer 
-// so 5 warps in total as opposed to 8 (per block I guess)
-//
-//
-// the producer 
-
 // TMA tile dimensions
 constexpr int BM = 128;
 constexpr int BN = 128;
@@ -65,9 +35,107 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
   __shared__ alignas(128) half sA[BM * BK * QSIZE];
   __shared__ alignas(128) half sB[BK * BN * QSIZE];
 
-  // so what does the kernel do next? 
-  // we still need the accumulator but not all threads will be involved in the computation
-  // only the consumer threads should have the accumulator
+  // init synchronization barriers
+  // the producer waits on empty and arrives on full
+  // the consumer waits on full and arrives on empty
+  // also arrives on all empty barriers, as the initial state of the buffer is empty
+  __shared__ barrier full[QSIZE], empty[QSIZE]
+  if (threadIdx.x == 0) {
+    for (int i = 0; i < QSIZE; i++) {
+      init(&full[i], 1);
+      init(&empty[i], 1);
+
+      // signal that all buffers are empty
+      // so the producer can begin work immediately
+      empty[i].arrive()
+    }
+    cde::fence_proxy_sync_shared_cta();
+  }
+  __syncthreads();
+
+  // initialize the result accumulator for each thread
+  float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
+
+  if threadIdx.x > 127 {
+    // producer warp
+    if threadIx.x % 32 == 0 {
+      // elected producer thread in the producer warp
+    }
+
+  } else {
+    // consumer warp group
+    // responsible for computing a single 128 x 128 output tile
+    // it does the computation in phases, by loading BM x BK for A
+    // and BK x BN for B, which amounts to 128 x 64 each
+    // 4096 / 64 = 64 phases
+    
+    // set all buffer slots to empty at the start
+    // so the consumer can start populating it
+    for (int i = 0; i < QSIZE; i++) {
+      empty[i].arrive();
+    }
+
+    // compute the number of blocks in the K dimension
+    // this determines the number of phases per output tile
+    int no_blocks_k_dim = (K + BK - 1) / BK;
+
+    // no of blocks in the M and N dimension
+    const int tile_m = blockIdx.y;
+    const int tile_n = blockIdx.x;
+
+    for (int phase = 0; phase < no_blocks_k_dim; phase++){
+      // ensure there is data in the queue to consume
+      int queue_position = phase % QSIZE;
+
+      // perform the WGMMA computation
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+
+      // determine the number of WGMMA computations for this phase
+      int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
+
+      // the output tile is 128 x 128
+      // but the wgmma instruction we use is m64n128k16
+      // which computes a 64 x 128 output
+      // this means we also need to iterate over the M dimension
+      for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++){
+        // for each M tile we perform the wgmma computation
+        for (int offset = 0; offset < no_wgmma_tiles; offset++){
+          // TODO: we need to know what portion of the queue we are in so we can build the correct shared memory descriptor
+          uint64_t desc_a = shared_mem_descriptor(
+              &sA[m_tile * WGMMA_M * BK + offset * WGMMA_K], BK);
+          uint64_t desc_b = shared_mem_descriptor(
+              &sB[offset * WGMMA_K], BK);
+          wgmma128(acc[m_tile], desc_a, desc_b);
+        }
+      }
+
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }
+
+    // write the accumulator values to global memory
+    const int tid = threadIdx.x;
+    const int warp_id = tid / 32;
+    const int lane_id = tid % 32;
+
+    for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++) {
+      for (int reg_id = 0; reg_id < WGMMA_N / 2; reg_id++) {
+        const int row =
+            16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
+        const int col =
+            (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
+
+        const int c_row =
+            blockIdx.y * BM + m_tile * WGMMA_M + row;
+        const int c_col = blockIdx.x * BN + col;
+
+        if (c_row < M && c_col < N) {
+          C[c_row * N + c_col] = __float2half(acc[m_tile][reg_id]);
+        }
+      }
+    }
+  }
+
 }
 
 static void launch_kernel4(int M, int N, int K, const half *A, const half *B,

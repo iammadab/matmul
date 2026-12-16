@@ -81,7 +81,7 @@ __global__ void kernel3(
     int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
 
     // our output tile is 128 x 128
-    // by the wgmma instruction we use is m64n128k16
+    // but the wgmma instruction we use is m64n128k16
     // which computes a 64 x 128 output
     // this means we also need to iterate on the M dimension
     for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++) {
