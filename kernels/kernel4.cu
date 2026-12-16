@@ -54,34 +54,44 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
   }
   __syncthreads();
 
-  // what is my consumer flow
-  // first we get the queue_position
-  // then we get the full phase
-  // next we wait for the queu position slott to be full
-  // then we get the correct shared mem base address
-  // perform the wgmma
-  // and then arrive on the queue
-  //
-  // what will the producer flow be
-  // this should calculate the slot position also
-  // wait on empty for that slow which should already be empty
-  // perform the tma loads 
-  // and then signal full
-
   if (threadIdx.x > 127) {
-    // producer warp
-    if (threadIx.x % 32 == 0) {
-      // elected producer thread in the producer warp
-      int queue_position = phase % QSIZE;
+    // Producer warp: thread 128 is the sole producer representative.
+    if (threadIdx.x == 128) {
+      const int no_blocks_k_dim = (K + BK - 1) / BK;
+      constexpr uint32_t BYTES_A = BM * BK * sizeof(half);
+      constexpr uint32_t BYTES_B = BK * BN * sizeof(half);
 
-      // emtpy start with wait parity 1, since
-      // all slots are initially available
-      uint32_t empty_phase = ((phase / QSIZE) & 1) ^ 1;
+      for (int k_tile = 0; k_tile < no_blocks_k_dim; ++k_tile) {
+        const int queue_position = k_tile % QSIZE;
+        const uint32_t generation = k_tile / QSIZE;
 
-      // wait for the slot to become empty
-      while (!cuda::ptx::mbarrier_try_wait_parity(&empty[queue_position], empty_phase)){}
+        // Each slot is initially empty. On later generations, wait for the
+        // consumer arrival that completes the preceding empty phase.
+        if (generation > 0) {
+          const uint32_t empty_phase = (generation - 1) & 1;
+          while (!cuda::ptx::mbarrier_try_wait_parity(
+              &empty[queue_position], empty_phase)) {
+          }
+        }
 
-      // load a and load b
+        half* tile_a = &sA[queue_position * BM * BK];
+        half* tile_b = &sB[queue_position * BK * BN];
+        const uint32_t tx_bytes = BYTES_A + BYTES_B;
+
+        cuda::ptx::mbarrier_arrive_expect_tx(
+            cuda::ptx::sem_release, cuda::ptx::scope_cta,
+            cuda::ptx::space_shared, &full[queue_position], tx_bytes);
+
+        const int32_t coords_a[2] = {k_tile * BK, blockIdx.y * BM};
+        const int32_t coords_b[2] = {k_tile * BK, blockIdx.x * BN};
+
+        cuda::ptx::cp_async_bulk_tensor(
+            cuda::ptx::space_cluster, cuda::ptx::space_global, tile_a, &AMap,
+            coords_a, &full[queue_position]);
+        cuda::ptx::cp_async_bulk_tensor(
+            cuda::ptx::space_cluster, cuda::ptx::space_global, tile_b, &BMap,
+            coords_b, &full[queue_position]);
+      }
     }
   } else {
     // consumer warp group
