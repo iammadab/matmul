@@ -54,10 +54,34 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
   }
   __syncthreads();
 
-  if threadIdx.x > 127 {
+  // what is my consumer flow
+  // first we get the queue_position
+  // then we get the full phase
+  // next we wait for the queu position slott to be full
+  // then we get the correct shared mem base address
+  // perform the wgmma
+  // and then arrive on the queue
+  //
+  // what will the producer flow be
+  // this should calculate the slot position also
+  // wait on empty for that slow which should already be empty
+  // perform the tma loads 
+  // and then signal full
+
+  if (threadIdx.x > 127) {
     // producer warp
-    if threadIx.x % 32 == 0 {
+    if (threadIx.x % 32 == 0) {
       // elected producer thread in the producer warp
+      int queue_position = phase % QSIZE;
+
+      // emtpy start with wait parity 1, since
+      // all slots are initially available
+      uint32_t empty_phase = ((phase / QSIZE) & 1) ^ 1;
+
+      // wait for the slot to become empty
+      while (!cuda::ptx::mbarrier_try_wait_parity(&empty[queue_position], empty_phase)){}
+
+      // load a and load b
     }
   } else {
     // consumer warp group
@@ -92,7 +116,7 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
 
       // determine the base address of the current slot
       auto* tile_a = &sA[queue_position * BM * BK];
-      auto* tile_b = &SB[queue_position * BN * BK];
+      auto* tile_b = &sB[queue_position * BN * BK];
 
       // perform the WGMMA computation
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
