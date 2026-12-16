@@ -35,26 +35,27 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
   __shared__ alignas(128) half sA[BM * BK * QSIZE];
   __shared__ alignas(128) half sB[BK * BN * QSIZE];
 
+  // initialize the result accumulator for each thread
+  float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
+
   // init synchronization barriers
   // the producer waits on empty and arrives on full
   // the consumer waits on full and arrives on empty
   // also arrives on all empty barriers, as the initial state of the buffer is empty
-  __shared__ barrier full[QSIZE], empty[QSIZE]
+  __shared__ uint64_t full[QSIZE];
+  __shared__ uint64_t empty[QSIZE];
+
   if (threadIdx.x == 0) {
     for (int i = 0; i < QSIZE; i++) {
-      init(&full[i], 1);
-      init(&empty[i], 1);
-
-      // signal that all buffers are empty
-      // so the producer can begin work immediately
-      empty[i].arrive()
+      cuda::ptx::mbarrier_init(&full[i], 1);
+      cuda::ptx::mbarrier_init(&empty[i], 1);
     }
-    cde::fence_proxy_sync_shared_cta();
+    cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
   }
   __syncthreads();
 
-  // initialize the result accumulator for each thread
-  float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
+  uint32_t full_phase = 0; // consumer tracks this
+  uint32_t empty_phase = 1; // producer tracks this
 
   if threadIdx.x > 127 {
     // producer warp
@@ -69,12 +70,6 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
     // and BK x BN for B, which amounts to 128 x 64 each
     // 4096 / 64 = 64 phases
     
-    // set all buffer slots to empty at the start
-    // so the consumer can start populating it
-    for (int i = 0; i < QSIZE; i++) {
-      empty[i].arrive();
-    }
-
     // compute the number of blocks in the K dimension
     // this determines the number of phases per output tile
     int no_blocks_k_dim = (K + BK - 1) / BK;
