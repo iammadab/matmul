@@ -153,7 +153,7 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
       asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
       
       // signal that the slot is empty
-      if threadIdx.x == 0 {
+      if (threadIdx.x == 0) {
         cuda::ptx::mbarrier_arrive(&empty[queue_position]);
       }
     }
