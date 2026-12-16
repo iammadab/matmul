@@ -54,15 +54,11 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
   }
   __syncthreads();
 
-  uint32_t full_phase = 0; // consumer tracks this
-  uint32_t empty_phase = 1; // producer tracks this
-
   if threadIdx.x > 127 {
     // producer warp
     if threadIx.x % 32 == 0 {
       // elected producer thread in the producer warp
     }
-
   } else {
     // consumer warp group
     // responsible for computing a single 128 x 128 output tile
@@ -82,6 +78,22 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
       // ensure there is data in the queue to consume
       int queue_position = phase % QSIZE;
 
+      // at barrier initialization, full_phase is 0
+      // after QSIZE steps, all at set to 1
+      // next generation of QSIZE steps will need to 
+      // treat full_phase as 1 and then move it to 0
+      // ...
+      // this line computes the expected value for full_phase
+      // given the current phase and the size of the queue
+      uint32_t full_phase = (phase / QSIZE) & 1;
+
+      // wait for the slot to become full
+      while (!cuda::ptx::mbarrier_try_wait_parity(&full[queue_position], full_phase)){}
+
+      // determine the base address of the current slot
+      auto* tile_a = &sA[queue_position * BM * BK];
+      auto* tile_b = &SB[queue_position * BN * BK];
+
       // perform the WGMMA computation
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 
@@ -95,17 +107,21 @@ __global__ void kernel4(int M, int N, int K, const __grid_constant__ CUtensorMap
       for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++){
         // for each M tile we perform the wgmma computation
         for (int offset = 0; offset < no_wgmma_tiles; offset++){
-          // TODO: we need to know what portion of the queue we are in so we can build the correct shared memory descriptor
           uint64_t desc_a = shared_mem_descriptor(
-              &sA[m_tile * WGMMA_M * BK + offset * WGMMA_K], BK);
+              &tile_a[m_tile * WGMMA_M * BK + offset * WGMMA_K], BK);
           uint64_t desc_b = shared_mem_descriptor(
-              &sB[offset * WGMMA_K], BK);
+              &tile_b[offset * WGMMA_K], BK);
           wgmma128(acc[m_tile], desc_a, desc_b);
         }
       }
 
       asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      
+      // signal that the slot is empty
+      if threadIdx.x == 0 {
+        cuda::ptx::mbarrier_arrive(&empty[queue_position]);
+      }
     }
 
     // write the accumulator values to global memory
