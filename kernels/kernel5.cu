@@ -1,0 +1,218 @@
+#include "../common.cuh"
+#include "shared_utils.cuh"
+#include "wgmma.cuh"
+#include <cuda.h>
+#include <cuda/barrier>
+#include <cuda_runtime.h>
+#include <utility>
+
+using barrier = cuda::barrier<cuda::thread_scope_block>;
+namespace cde = cuda::device::experimental;
+
+// TMA tile dimensions
+constexpr int BM = 128;
+constexpr int BN = 256;
+constexpr int BK = 64;
+
+// WGMMA tile dimensions
+constexpr int WGMMA_M = 64;
+constexpr int WGMMA_N = 128;
+constexpr int WGMMA_K = 16;
+
+// size of the shared queue for the 
+// producer and consumer
+constexpr int QSIZE = 3;
+
+// keep all TMA destinations at the origin of the 128B swizzle pattern
+constexpr int SWIZZLE_ALIGNMENT = 1024;
+static_assert((BM * BK * sizeof(half)) % SWIZZLE_ALIGNMENT == 0);
+static_assert((BK * BN * sizeof(half)) % SWIZZLE_ALIGNMENT == 0);
+
+struct SharedTiles {
+  alignas(SWIZZLE_ALIGNMENT) half A[BM * BK * QSIZE];
+  alignas(SWIZZLE_ALIGNMENT) half B[BK * BN * QSIZE];
+};
+
+static __device__ __forceinline__ void wait_for_phase(uint64_t* mbarrier, uint32_t phase) {
+  while (!cuda::ptx::mbarrier_try_wait_parity(mbarrier, phase)){}
+}
+
+__global__ void kernel5(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C) {
+  // the layout is as follows
+  // consumer 1 = thread 0 - 127
+  // consumer 2 = thread 128 - 255
+  // producer   = thread 256 - 287
+  //
+  // the producer will load the common A tile and then 
+  // the B tiles for consumer 1 and consumer 2
+  // the main thing we are taking advantage of here is
+  // the A tile reuse.
+
+  // Dynamic shared storage for the A and B tile queues
+  extern __shared__ __align__(SWIZZLE_ALIGNMENT) unsigned char dynamic_smem[];
+  auto* shared_tiles = reinterpret_cast<SharedTiles*>(dynamic_smem);
+  half* sA = shared_tiles->A;
+  half* sB = shared_tiles->B;
+
+  // initialize the result accumulator for each thread
+  float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
+
+  // init synchronization barriers
+  // the producer waits on empty and arrives on full
+  // the consumer waits on full and arrives on empty
+  __shared__ uint64_t full[QSIZE];
+  __shared__ uint64_t empty[QSIZE];
+
+  if (threadIdx.x == 0) {
+    for (int i = 0; i < QSIZE; i++) {
+      cuda::ptx::mbarrier_init(&full[i], 1);
+      // Both consumer warpgroups must finish before the producer reuses a slot.
+      cuda::ptx::mbarrier_init(&empty[i], 2);
+    }
+    cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+  }
+  __syncthreads();
+
+  if (threadIdx.x > 255) {
+    // producer warp: thread 256 is the sole producer representative
+    if (threadIdx.x == 256) {
+      const int no_blocks_k_dim = (K + BK - 1) / BK;
+      constexpr uint32_t BYTES_A = BM * BK * sizeof(half);
+      constexpr uint32_t BYTES_B = BK * BN * sizeof(half);
+
+      for (int k_tile = 0; k_tile < no_blocks_k_dim; k_tile++) {
+        const int queue_position = k_tile % QSIZE;
+        const uint32_t generation = k_tile / QSIZE;
+
+        // each slot starts empty, only wait after looping around
+        if (generation > 0) {
+          const uint32_t empty_phase = (generation - 1) & 1;
+          wait_for_phase(&empty[queue_position], empty_phase);
+        }
+
+        half* tile_a = &sA[queue_position * BM * BK];
+        half* tile_b = &sB[queue_position * BK * BN];
+        const uint32_t tx_bytes = BYTES_A + BYTES_B;
+
+        // add byte arrival requirements
+        cuda::ptx::mbarrier_arrive_expect_tx(
+            cuda::ptx::sem_release, cuda::ptx::scope_cta,
+            cuda::ptx::space_shared, &full[queue_position], tx_bytes);
+
+        const int32_t coords_a[2] = {k_tile * BK, static_cast<int>(blockIdx.y) * BM};
+        const int32_t coords_b[2] = {k_tile * BK, static_cast<int>(blockIdx.x) * BN};
+
+        // async load A tile
+        cuda::ptx::cp_async_bulk_tensor(
+            cuda::ptx::space_cluster, cuda::ptx::space_global, tile_a, &AMap,
+            coords_a, &full[queue_position]);
+        
+        // async load B tile
+        cuda::ptx::cp_async_bulk_tensor(
+            cuda::ptx::space_cluster, cuda::ptx::space_global, tile_b, &BMap,
+            coords_b, &full[queue_position]);
+      }
+    }
+  } else {
+    // consumer warp groups (threads 0 - 255)
+    const int consumer_id = threadIdx.x / 128;
+    const int consumer_thread = threadIdx.x % 128;
+    const int no_blocks_k_dim = (K + BK - 1) / BK;
+
+    for (int phase = 0; phase < no_blocks_k_dim; ++phase) {
+      const int queue_position = phase % QSIZE;
+      
+      // wait for both TMA loads to complete this slot's full phase
+      const uint32_t full_phase = (phase / QSIZE) & 1;
+      wait_for_phase(&full[queue_position], full_phase);
+
+      // determine the base address of the current slot
+      // for the a tile and the b tile
+      half* tile_a = &sA[queue_position * BM * BK];
+      half* tile_b = &sB[queue_position * BK * BN]
+                   + consumer_id * WGMMA_N * BK;
+
+      // perform the WGMMA computation
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+
+      // determine the number of WGMMA computations for this phase
+      int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
+
+      #pragma unroll
+      for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++) {
+        #pragma unroll
+        for (int k_offset = 0; k_offset < no_wgmma_tiles; k_offset++) {
+          uint64_t desc_a = shared_mem_descriptor(
+              &tile_a[m_tile * WGMMA_M * BK + k_offset * WGMMA_K], BK);
+          uint64_t desc_b = shared_mem_descriptor(
+              &tile_b[k_offset * WGMMA_K], BK);
+          wgmma128(acc[m_tile], desc_a, desc_b);
+        }
+      }
+
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+
+      // Signal this queue slot empty only after both consumer warpgroups have
+      // finished using its A and B tiles.
+      if (consumer_thread == 0) {
+        cuda::ptx::mbarrier_arrive(&empty[queue_position]);
+      }
+    }
+
+    const int warp_id = consumer_thread / 32;
+    const int lane_id = consumer_thread % 32;
+
+    #pragma unroll
+    for (int m_tile = 0; m_tile < BM / WGMMA_M; ++m_tile) {
+      #pragma unroll
+      for (int reg_id = 0; reg_id < WGMMA_N / 2; ++reg_id) {
+        const int row =
+            16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
+        const int col =
+            (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
+
+        const int c_row = blockIdx.y * BM + m_tile * WGMMA_M + row;
+        const int c_col =
+            blockIdx.x * BN + consumer_id * WGMMA_N + col;
+
+        if (c_row < M && c_col < N) {
+          C[c_row * N + c_col] = __float2half(acc[m_tile][reg_id]);
+        }
+      }
+    }
+  }
+
+
+}
+
+static void launch_kernel5(int M, int N, int K, const half *A, const half *B, half *C) {
+  // create tensor map A
+  CUtensorMap AMap = make_tmap(A, M, K, BM, BK);
+  // create tensor map B
+  CUtensorMap BMap = make_tmap(B, N, K, BN, BK);
+
+  // launch configuration
+  
+  // now we are going to have two consumers 
+  // so 2 warpgroups for consumers then a single warp for the producer
+  // that will be (128 * 2) + 32 = 256 + 32 = 288 threads
+  constexpr int THREADS_PER_BLOCK = 288;
+  constexpr size_t DYNAMIC_SMEM_BYTES = sizeof(SharedTiles);
+
+  CHECK_ERR(cudaFuncSetAttribute(kernel5, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(DYNAMIC_SMEM_BYTES)));
+
+  // grid dimension
+  const int m_tiles = (M + BM - 1) / BM;
+  const int n_tiles = (N + BN - 1) / BN;
+
+  // launch the kernel
+  const dim3 grid(n_tiles, m_tiles);
+  kernel5<<<grid, THREADS_PER_BLOCK, DYNAMIC_SMEM_BYTES>>>(M, N, K, AMap, BMap, C);
+  CHECK_ERR(cudaGetLastError());
+}
+
+int main(void) {
+  run_correctness(launch_cublas, launch_kernel5);
+  return run_benchmark(launch_kernel5);
+}
