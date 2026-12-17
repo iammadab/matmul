@@ -26,12 +26,12 @@ constexpr int QSIZE = 2;
 // keep all TMA destinations at the origin of the 128B swizzle pattern
 constexpr int SWIZZLE_ALIGNMENT = 1024;
 static_assert((BM * BK * sizeof(half)) % SWIZZLE_ALIGNMENT == 0);
-static_assert((Bk * BN * sizeof(half)) % SWIZZLE_ALIGNMENT == 0);
+static_assert((BK * BN * sizeof(half)) % SWIZZLE_ALIGNMENT == 0);
 
 struct SharedTiles {
   alignas(SWIZZLE_ALIGNMENT) half A[BM * BK * QSIZE];
   alignas(SWIZZLE_ALIGNMENT) half B[BK * BN * QSIZE];
-}
+};
 
 static __device__ __forceinline__ void wait_for_phase(uint64_t* mbarrier, uint32_t phase) {
   while (!cuda::ptx::mbarrier_try_wait_parity(mbarrier, phase)){}
@@ -66,7 +66,8 @@ __global__ void kernel5(int M, int N, int K, const __grid_constant__ CUtensorMap
   if (threadIdx.x == 0) {
     for (int i = 0; i < QSIZE; i++) {
       cuda::ptx::mbarrier_init(&full[i], 1);
-      cuda::ptx::mbarrier_init(&empty[i], 1);
+      // Both consumer warpgroups must finish before the producer reuses a slot.
+      cuda::ptx::mbarrier_init(&empty[i], 2);
     }
     cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
   }
@@ -75,7 +76,7 @@ __global__ void kernel5(int M, int N, int K, const __grid_constant__ CUtensorMap
   if (threadIdx.x > 255) {
     // producer warp: thread 256 is the sole producer representative
     if (threadIdx.x == 256) {
-      const int no_blocks_k_diim = (K + BK - 1) / BK;
+      const int no_blocks_k_dim = (K + BK - 1) / BK;
       constexpr uint32_t BYTES_A = BM * BK * sizeof(half);
       constexpr uint32_t BYTES_B = BK * BN * sizeof(half);
 
@@ -89,8 +90,8 @@ __global__ void kernel5(int M, int N, int K, const __grid_constant__ CUtensorMap
           wait_for_phase(&empty[queue_position], empty_phase);
         }
 
-        half tile_a = &sA[queue_position * BM * BK];
-        half tile_b = &sB[queue_position * BK * BN];
+        half* tile_a = &sA[queue_position * BM * BK];
+        half* tile_b = &sB[queue_position * BK * BN];
         const uint32_t tx_bytes = BYTES_A + BYTES_B;
 
         // add byte arrival requirements
@@ -129,7 +130,7 @@ __global__ void kernel5(int M, int N, int K, const __grid_constant__ CUtensorMap
       // for the a tile and the b tile
       half* tile_a = &sA[queue_position * BM * BK];
       half* tile_b = &sB[queue_position * BK * BN]
-                   + consumer_id * WGMMA_N;
+                   + consumer_id * WGMMA_N * BK;
 
       // perform the WGMMA computation
       asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
