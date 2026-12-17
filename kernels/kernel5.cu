@@ -158,6 +158,28 @@ __global__ void kernel5(int M, int N, int K, const __grid_constant__ CUtensorMap
         cuda::ptx::mbarrier_arrive(&empty[queue_position]);
       }
     }
+
+    const int warp_id = consumer_thread / 32;
+    const int lane_id = consumer_thread % 32;
+
+    #pragma unroll
+    for (int m_tile = 0; m_tile < BM / WGMMA_M; ++m_tile) {
+      #pragma unroll
+      for (int reg_id = 0; reg_id < WGMMA_N / 2; ++reg_id) {
+        const int row =
+            16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
+        const int col =
+            (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
+
+        const int c_row = blockIdx.y * BM + m_tile * WGMMA_M + row;
+        const int c_col =
+            blockIdx.x * BN + consumer_id * WGMMA_N + col;
+
+        if (c_row < M && c_col < N) {
+          C[c_row * N + c_col] = __float2half(acc[m_tile][reg_id]);
+        }
+      }
+    }
   }
 
 
