@@ -113,9 +113,51 @@ __global__ void kernel5(int M, int N, int K, const __grid_constant__ CUtensorMap
       }
     }
   } else {
-    // consumer logic
-    // TODO: parametize the different consumer (this will be on B tile loading)
-    // and probably on epilogue, but not sure
+    // consumer warp groups (threads 0 - 255)
+    const int consumer_id = threadIdx.x / 128;
+    const int consumer_thread = threadIdx.x % 128;
+    const int no_blocks_k_dim = (K + BK - 1) / BK;
+
+    for (int phase = 0; phase < no_blocks_k_dim; ++phase) {
+      const int queue_position = phase % QSIZE;
+      
+      // wait for both TMA loads to complete this slot's full phase
+      const uint32_t full_phase = (phase / QSIZE) & 1;
+      wait_for_phase(&full[queue_position], full_phase);
+
+      // determine the base address of the current slot
+      // for the a tile and the b tile
+      half* tile_a = &sA[queue_position * BM * BK];
+      half* tile_b = &sB[queue_position * BK * BN]
+                   + consumer_id * WGMMA_N;
+
+      // perform the WGMMA computation
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+
+      // determine the number of WGMMA computations for this phase
+      int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
+
+      #pragma unroll
+      for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++) {
+        #pragma unroll
+        for (int k_offset = 0; k_offset < no_wgmma_tiles; k_offset++) {
+          uint64_t desc_a = shared_mem_descriptor(
+              &tile_a[m_tile * WGMMA_M * BK + k_offset * WGMMA_K], BK);
+          uint64_t desc_b = shared_mem_descriptor(
+              &tile_b[k_offset * WGMMA_K], BK);
+          wgmma128(acc[m_tile], desc_a, desc_b);
+        }
+      }
+
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+
+      // Signal this queue slot empty only after both consumer warpgroups have
+      // finished using its A and B tiles.
+      if (consumer_thread == 0) {
+        cuda::ptx::mbarrier_arrive(&empty[queue_position]);
+      }
+    }
   }
 
 
