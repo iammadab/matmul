@@ -21,7 +21,7 @@ constexpr int WGMMA_K = 16;
 
 // size of the shared queue for the 
 // producer and consumer
-constexpr int QSIZE = 2;
+constexpr int QSIZE = 3;
 
 // keep all TMA destinations at the origin of the 128B swizzle pattern
 constexpr int SWIZZLE_ALIGNMENT = 1024;
