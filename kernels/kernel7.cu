@@ -24,6 +24,13 @@ constexpr int BK = 64;
 // size of the shared queue for the producer and consumer
 constexpr int QSIZE = 3;
 
+static __device__ __forceinline__ void advance_queue(int& slot, uint32_t& parity) {
+  if (++slot == QSIZE) {
+    slot = 0;
+    parity ^= 1;
+  }
+}
+
 // keep all TMA destinations at the origin of the 128B swizzle patternnn
 constexpr int SWIZZLE_ALIGNMENT = 1024;
 static_assert((BM * BK * sizeof(half)) % SWIZZLE_ALIGNMENT == 0);
@@ -100,6 +107,9 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
       cuda::ptx::mbarrier_init(&full[i], 1);
       // both consumer warpgroups must finish before the producer reuses a slot
       cuda::ptx::mbarrier_init(&empty[i], 2);
+      // Complete the initial empty phase so the first producer wait succeeds.
+      cuda::ptx::mbarrier_arrive(&empty[i]);
+      cuda::ptx::mbarrier_arrive(&empty[i]);
     }
     cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
   }
@@ -112,6 +122,8 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
       const int no_blocks_k_dim = (K + BK - 1) / BK;
       constexpr uint32_t BYTES_A = BM * BK * sizeof(half);
       constexpr uint32_t BYTES_B = BK * BN * sizeof(half);
+      int queue_position = 0;
+      uint32_t parity = 0;
 
       // iterate over multiple output tiles
       int tile_m, tile_n;
@@ -119,19 +131,7 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
            schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
            ++iteration) {
         for (int k_tile = 0; k_tile < no_blocks_k_dim; k_tile++) {
-          // to compute the correct queue position and slot phase
-          // we need to know how many sub tiles (i.e. tiles occupying one slot) we have seen
-          // so we can compute the exact queue position and phase
-          int no_sub_tiles_seen = iteration * no_blocks_k_dim + k_tile;
-
-          const int queue_position = no_sub_tiles_seen % QSIZE;
-          const uint32_t generation = no_sub_tiles_seen / QSIZE;
-
-          // each slot starts empty, only block on barrier after looping
-          if (generation > 0) {
-            const uint32_t empty_phase = (generation - 1) & 1;
-            wait_for_phase(&empty[queue_position], empty_phase);
-          }
+          wait_for_phase(&empty[queue_position], parity);
 
           half* tile_a = &sA[queue_position * BM * BK];
           half* tile_b = &sB[queue_position * BK * BN];
@@ -154,6 +154,7 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
           cuda::ptx::cp_async_bulk_tensor(
               cuda::ptx::space_cluster, cuda::ptx::space_global, tile_b, &BMap,
               coords_b, &full[queue_position]);
+          advance_queue(queue_position, parity);
         }
       }
 
@@ -163,6 +164,8 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
     const int consumer_id = threadIdx.x / 128;
     const int consumer_thread = threadIdx.x % 128;
     const int no_blocks_k_dim = (K + BK - 1) / BK;
+    int queue_position = 0;
+    uint32_t parity = 0;
 
     // iterate over multiple output files
     int tile_m, tile_n;
@@ -171,18 +174,9 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
          ++iteration) {
       float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
 
-      for (int phase = 0; phase < no_blocks_k_dim; phase++) {
-        // to compute the correct queue position and slot phase
-        // we need to know how many sub tiles (i.e. tiles occupying one slot) we have seen
-        // so we can compute the exact queue position and phase
-        int no_sub_tiles_seen = iteration * no_blocks_k_dim + phase;
-
-        const int queue_position = no_sub_tiles_seen % QSIZE;
-        const uint32_t generation = no_sub_tiles_seen / QSIZE;
-
+      for (int k_tile = 0; k_tile < no_blocks_k_dim; k_tile++) {
         // wait for both TMA loads to complete this slot's full phase
-        const uint32_t full_phase = generation & 1;
-        wait_for_phase(&full[queue_position], full_phase);
+        wait_for_phase(&full[queue_position], parity);
 
         // determine the base address of the current slot
         // for the a tile and the b tile
@@ -214,6 +208,7 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
         if (consumer_thread == 0) {
             cuda::ptx::mbarrier_arrive(&empty[queue_position]);
         }
+        advance_queue(queue_position, parity);
       }
 
       // epilogue
