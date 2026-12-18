@@ -215,53 +215,24 @@ void kernel8(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
       const int warp_id = consumer_thread / 32;
       const int lane_id = consumer_thread % 32;
 
-      // check if this block has out of bounds elements
-      const bool full_tile = (tile_m + 1) * BM <= M && (tile_n + 1) * BN <= N;
-
-      const bool aligned = N % 2 == 0;
-
-      if (full_tile && aligned) {
-        // fast epilogue
-        // packed conversion and 32 bit stores
+      // C is column-major. Each group of eight registers spans two rows
+      // and two pairs of columns in the WGMMA accumulator layout.
+      #pragma unroll
+      for (int m_tile = 0; m_tile < BM / WGMMA_M; ++m_tile) {
+        const int row = tile_m * BM + m_tile * WGMMA_M + 16 * warp_id + lane_id / 4;
         #pragma unroll
-        for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++){
-          #pragma unroll
-          for(int reg_id = 0; reg_id < WGMMA_N / 2; reg_id += 2) {
-            // we jump by 2 because we are packing
-            const int row = 16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
-            const int col = (reg_id / 4) * 8 + (lane_id % 4) * 2;
-
-            const int c_row = tile_m * BM + m_tile * WGMMA_M + row;
-            const int c_col = tile_n * BN + consumer_id * WGMMA_N + col;
-
-            half2 packed = __floats2half2_rn(
-              acc[m_tile][reg_id],
-              acc[m_tile][reg_id + 1]
-            );
-
-            half* dst = &C[c_row * N + c_col];
-            *reinterpret_cast<half2*>(dst) = packed;
-          }
-        }
-      } else {
-        // fallback
-        #pragma unroll
-        for (int m_tile = 0; m_tile < BM / WGMMA_M; ++m_tile) {
-          #pragma unroll
-          for (int reg_id = 0; reg_id < WGMMA_N / 2; ++reg_id) {
-            const int row =
-                16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
-            const int col =
-                (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
-
-            const int c_row = tile_m * BM + m_tile * WGMMA_M + row;
-            const int c_col =
-                tile_n * BN + consumer_id * WGMMA_N + col;
-
-            if (c_row < M && c_col < N) {
-              C[c_row * N + c_col] = __float2half(acc[m_tile][reg_id]);
-            }
-          }
+        for (int i = 0; i < WGMMA_N / 16; ++i) {
+          const int col = tile_n * BN + consumer_id * WGMMA_N + 16 * i + 2 * (lane_id % 4);
+          const float* d = &acc[m_tile][8 * i];
+          half* dst = C + col * M + row;
+          dst[0] = __float2half_rn(d[0]);
+          dst[M] = __float2half_rn(d[1]);
+          dst[8] = __float2half_rn(d[2]);
+          dst[M + 8] = __float2half_rn(d[3]);
+          dst[8 * M] = __float2half_rn(d[4]);
+          dst[9 * M] = __float2half_rn(d[5]);
+          dst[8 * M + 8] = __float2half_rn(d[6]);
+          dst[9 * M + 8] = __float2half_rn(d[7]);
         }
       }
     }
@@ -306,7 +277,13 @@ static void launch_kernel8(int M, int N, int K, const half *A, const half *B,
   CHECK_ERR(cudaGetLastError());
 }
 
+static void launch_cublas_column_major(int M, int N, int K, const half *A,
+                                       const half *B, half *C) {
+  // Row-major C^T has the same memory layout as column-major C.
+  launch_cublas(N, M, K, B, A, C);
+}
+
 int main(void) {
-  run_correctness(launch_cublas, launch_kernel8);
+  run_correctness(launch_cublas_column_major, launch_kernel8);
   return run_benchmark(launch_kernel8);
 }
