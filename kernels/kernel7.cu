@@ -1,7 +1,20 @@
 #include "../common.cuh"
 #include "shared_utils.cuh"
+#include "wgmma.cuh"
 
 #include <assert.h>
+#include <cuda.h>
+#include <cuda/ptx>
+
+// WGMMA tile dimensions
+constexpr int WGMMA_M = 64;
+constexpr int WGMMA_N = 128;
+constexpr int WGMMA_K = 16;
+
+static __device__ __forceinline__ void wait_for_phase(uint64_t* mbarrier,
+                                                      uint32_t phase) {
+  while (!cuda::ptx::mbarrier_try_wait_parity(mbarrier, phase)) {}
+}
 
 // TMA tile dimensions
 constexpr int BM = 128;
@@ -126,7 +139,7 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
         // we need to know how many sub tiles (i.e. tiles occupying one slot) we have seen
         // so we can compute the exact queue position and phase
         int nth_output_tile = output_tile / gridDim.x;
-        int no_sub_tiles_seen = nth_output_tile * no_blocks_k_dim + k_tile;
+        int no_sub_tiles_seen = nth_output_tile * no_blocks_k_dim + phase;
 
         const int queue_position = no_sub_tiles_seen % QSIZE;
         const uint32_t generation = no_sub_tiles_seen / QSIZE;
@@ -163,7 +176,7 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
         // signal this queue slot empty only after both consumer warpgropus have finished
         // using its A and B tiles
         if (consumer_thread == 0) {
-          cuda::ptx::mbarrier_arrive(&empty[queue_position])
+            cuda::ptx::mbarrier_arrive(&empty[queue_position]);
         }
       }
 
