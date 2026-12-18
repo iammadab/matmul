@@ -42,42 +42,48 @@ struct SharedTiles {
 
 // responsible for scheduling closeby blocks 
 // for all active CTAs so that we have better L2 hit rate
+constexpr int CLUSTER_CTAS = 2;
+
 static __device__ __forceinline__ bool schedule_tile(
-    int cta_id, int iteration, int tile_count, int m_tiles, int n_tiles,
+    int cluster_id, int rank, int iteration, int m_tiles, int n_tiles,
     int& tile_m, int& tile_n) {
   constexpr int GROUP_M = 16;
-  constexpr int GROUP_N = 8;
-  constexpr int GROUP_SIZE = GROUP_M * GROUP_N;
+  constexpr int GROUP_N_PAIRS = 8 / CLUSTER_CTAS;
+  constexpr int GROUP_SIZE = GROUP_M * GROUP_N_PAIRS;
 
-  const int index = iteration * gridDim.x + cta_id;
-  if (index >= tile_count) return false;
+  // Schedule horizontal pairs first; the rank picks a column within the pair.
+  const int n_pairs = n_tiles / CLUSTER_CTAS;
+  const int index = iteration * (gridDim.x / CLUSTER_CTAS) + cluster_id;
+  if (index >= m_tiles * n_pairs) return false;
 
   // Complete groups need only one division by a runtime value.
-  if (m_tiles % GROUP_M == 0 && n_tiles % GROUP_N == 0) {
+  if (m_tiles % GROUP_M == 0 && n_pairs % GROUP_N_PAIRS == 0) {
     const int group = index / GROUP_SIZE;
-    const int groups_n = n_tiles / GROUP_N;
+    const int groups_n = n_pairs / GROUP_N_PAIRS;
     const int local = index % GROUP_SIZE;
-    tile_m = (group / groups_n) * GROUP_M + local / GROUP_N;
-    tile_n = (group % groups_n) * GROUP_N + local % GROUP_N;
+    tile_m = (group / groups_n) * GROUP_M + local / GROUP_N_PAIRS;
+    const int pair_n = (group % groups_n) * GROUP_N_PAIRS + local % GROUP_N_PAIRS;
+    tile_n = pair_n * CLUSTER_CTAS + rank;
     return true;
   }
 
   // Pack partial groups at the bottom and right without padding the schedule.
-  const int band_size = GROUP_M * n_tiles;
+  const int band_size = GROUP_M * n_pairs;
   const int first_m = (index / band_size) * GROUP_M;
   const int rows = min(GROUP_M, m_tiles - first_m);
   const int in_band = index % band_size;
-  const int group_size = rows * GROUP_N;
-  const int first_n = (in_band / group_size) * GROUP_N;
-  const int cols = min(GROUP_N, n_tiles - first_n);
+  const int group_size = rows * GROUP_N_PAIRS;
+  const int first_pair = (in_band / group_size) * GROUP_N_PAIRS;
+  const int cols = min(GROUP_N_PAIRS, n_pairs - first_pair);
   const int local = in_band % group_size;
   tile_m = first_m + local / cols;
-  tile_n = first_n + local % cols;
+  tile_n = (first_pair + local % cols) * CLUSTER_CTAS + rank;
   return true;
 }
 
 __global__ __launch_bounds__(288, 1)
-void kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C, int tile_count, int m_tiles, int n_tiles) {
+void __cluster_dims__(CLUSTER_CTAS, 1, 1)
+kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C, int m_tiles, int n_tiles) {
   // this kernel implements persistent kernels
   // so we launch the kernel once and that kernel is
   // responsible for multiple tiles.
@@ -88,6 +94,8 @@ void kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
   // consumer 1 = thread 0 - 127
   // consumer 2 = thread 128 - 255
   // producer   = thread 256 - 287
+  const int cluster_id = blockIdx.x / CLUSTER_CTAS;
+  const int cluster_rank = blockIdx.x % CLUSTER_CTAS;
 
   // Dynamic shared storage for the A and B tile queues
   extern __shared__ __align__(SWIZZLE_ALIGNMENT) unsigned char dynamic_smem[];
@@ -127,7 +135,7 @@ void kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
       // iterate over multiple output tiles
       int tile_m, tile_n;
       for (int iteration = 0;
-           schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
+           schedule_tile(cluster_id, cluster_rank, iteration, m_tiles, n_tiles, tile_m, tile_n);
            ++iteration) {
         for (int k_tile = 0; k_tile < no_blocks_k_dim; k_tile++) {
           wait_for_phase(&empty[queue_position], parity);
@@ -170,7 +178,7 @@ void kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
     // iterate over multiple output files
     int tile_m, tile_n;
     for (int iteration = 0;
-         schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
+         schedule_tile(cluster_id, cluster_rank, iteration, m_tiles, n_tiles, tile_m, tile_n);
          ++iteration) {
       float acc[WGMMA_N / 2] = {};
 
@@ -234,7 +242,7 @@ void kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
 static void launch_kernel9(int M, int N, int K, const half *A, const half *B,
                            half *C) {
   assert(M % BM == 0);
-  assert(N % BN == 0);
+  assert(N % (CLUSTER_CTAS * BN) == 0);
   assert(K % BK == 0);
 
   // create tensor map A
@@ -265,7 +273,8 @@ static void launch_kernel9(int M, int N, int K, const half *A, const half *B,
   constexpr int MAX_CTAS = 128;
   int grid = sm_count > tile_count ? tile_count : sm_count;
   if (grid > MAX_CTAS) grid = MAX_CTAS;
-  kernel9<<<grid, THREADS_PER_BLOCK, DYNAMIC_SMEM_BYTES>>>(M, N, K, AMap, BMap, C, tile_count, m_tiles, n_tiles);
+  grid -= grid % CLUSTER_CTAS;
+  kernel9<<<grid, THREADS_PER_BLOCK, DYNAMIC_SMEM_BYTES>>>(M, N, K, AMap, BMap, C, m_tiles, n_tiles);
   CHECK_ERR(cudaGetLastError());
 }
 
