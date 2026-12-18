@@ -303,8 +303,10 @@ static void launch_kernel7(int M, int N, int K, const half *A, const half *B,
   const int tile_count = m_tiles * n_tiles;
 
   // launch the kernel
-  // grid size is max sm_count
+  // Cap the grid at one 16 x 8 tile group per scheduling round.
+  constexpr int MAX_CTAS = 128;
   int grid = sm_count > tile_count ? tile_count : sm_count;
+  if (grid > MAX_CTAS) grid = MAX_CTAS;
   kernel7<<<grid, THREADS_PER_BLOCK, DYNAMIC_SMEM_BYTES>>>(M, N, K, AMap, BMap, C, tile_count, m_tiles, n_tiles);
   CHECK_ERR(cudaGetLastError());
 }
