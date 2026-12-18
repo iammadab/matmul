@@ -78,6 +78,7 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
           const int queue_position = no_sub_tiles_seen % QSIZE;
           const uint32_t generation = no_sub_tiles_seen / QSIZE;
 
+          // convert the 1D output tile index, to a 2D tile co-oordinate
           const int tile_m = output_tile / n_tiles;
           const int tile_n = output_tile % n_tiles;
 
@@ -113,7 +114,113 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
 
     }
   } else {
-    // consumer logic
+    // consumer warp gropus (threads 0 - 255)
+    const int consumer_id = threadIdx.x / 128;
+    const int consumer_thread = threadIdx.x % 128;
+    const int no_blocks_k_dim = (K + BK - 1) / BK;
+
+    // iterate over multiple output files
+    for (int output_tile = blockIdx.x; output_tile < tile_count; output_tile += gridDim.x) {
+      for (int phase = 0; phase < no_blocks_k_dim; phase++) {
+        // to compute the correct queue position and slot phase
+        // we need to know how many sub tiles (i.e. tiles occupying one slot) we have seen
+        // so we can compute the exact queue position and phase
+        int nth_output_tile = output_tile / gridDim.x;
+        int no_sub_tiles_seen = nth_output_tile * no_blocks_k_dim + k_tile;
+
+        const int queue_position = no_sub_tiles_seen % QSIZE;
+        const uint32_t generation = no_sub_tiles_seen / QSIZE;
+
+        // wait for both TMA loads to complete this slot's full phase
+        const uint32_t full_phase = generation & 1;
+        wait_for_phase(&full[queue_position], full_phase);
+
+        // determine the base address of the current slot
+        // for the a tile and the b tile
+        half* tile_a = &sA[queue_position * BM * BK];
+        half* tile_b = &sB[queue_position * BM * BK] + consumer_id * WGMMA_N * BK;
+
+        // perform the WGMMA computation
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        // determine the number of WGMMA computations for this phase
+        int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
+
+        #pragma unroll
+        for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++){
+          #pragma unroll
+          for (int k_offset = 0; k_offset < no_wgmma_tiles; k_offset++){
+            uint64_t desc_a = shared_mem_descriptor(
+                &tile_a[m_tile * WGMMA_M * BK + k_offset * WGMMA_K], BK);
+            uint64_t desc_b = shared_mem_descriptor(
+                &tile_b[k_offset * WGMMA_K], BK);
+            wgmma128(acc[m_tile], desc_a, desc_b);
+          }
+        }
+
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+
+        // signal this queue slot empty only after both consumer warpgropus have finished
+        // using its A and B tiles
+        if (consumer_thread == 0) {
+          cuda::ptx::mbarrier_arrive(&empty[queue_position])
+        }
+      }
+
+      // epilogue
+      const int warp_id = consumer_thread / 32;
+      const int lane_id = consumer_thread % 32;
+
+      // check if this block has out of bounds elements
+      const bool full_tile = (blockIdx.y + 1) * BM <= M && (blockIdx.x + 1) * BN <= N;
+
+      const bool aligned = N % 2 == 0;
+
+      if (full_tile && aligned) {
+        // fast epilogue
+        // packed conversion and 32 bit stores
+        #pragma unroll
+        for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++){
+          #pragma unroll
+          for(int reg_id = 0; reg_id < WGMMA_N / 2; reg_id += 2) {
+            // we jump by 2 because we are packing
+            const int row = 16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
+            const int col = (reg_id / 4) * 8 + (lane_id % 4) * 2;
+
+            const int c_row = blockIdx.y * BM + m_tile * WGMMA_M + row;
+            const int c_col = blockIdx.x * BN + consumer_id * WGMMA_N + col;
+
+            half2 packed = __floats2half2_rn(
+              acc[m_tile][reg_id],
+              acc[m_tile][reg_id + 1]
+            );
+
+            half* dst = &C[c_row * N + c_col];
+            *reinterpret_cast<half2*>(dst) = packed;
+          }
+        }
+      } else {
+        // fallback
+        #pragma unroll
+        for (int m_tile = 0; m_tile < BM / WGMMA_M; ++m_tile) {
+          #pragma unroll
+          for (int reg_id = 0; reg_id < WGMMA_N / 2; ++reg_id) {
+            const int row =
+                16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
+            const int col =
+                (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
+
+            const int c_row = blockIdx.y * BM + m_tile * WGMMA_M + row;
+            const int c_col =
+                blockIdx.x * BN + consumer_id * WGMMA_N + col;
+
+            if (c_row < M && c_col < N) {
+              C[c_row * N + c_col] = __float2half(acc[m_tile][reg_id]);
+            }
+          }
+        }
+      }
+    }
   }
 }
 

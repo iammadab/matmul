@@ -119,7 +119,7 @@ __global__ void kernel6(int M, int N, int K, const __grid_constant__ CUtensorMap
     const int consumer_thread = threadIdx.x % 128;
     const int no_blocks_k_dim = (K + BK - 1) / BK;
 
-    for (int phase = 0; phase < no_blocks_k_dim; ++phase) {
+    for (int phase = 0; phase < no_blocks_k_dim; phase++) {
       const int queue_position = phase % QSIZE;
 
       // wait for both TMA loads to complete this slot's full phase
