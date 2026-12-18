@@ -34,7 +34,8 @@ struct SharedTiles {
   alignas(SWIZZLE_ALIGNMENT) half B[BK * BN * QSIZE];
 };
 
-__global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C, int tile_count, int m_tiles, int n_tiles) {
+__global__ __launch_bounds__(288, 1)
+void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C, int tile_count, int m_tiles, int n_tiles) {
   // this kernel implements persistent kernels
   // so we launch the kernel once and that kernel is
   // responsible for multiple tiles.
@@ -51,9 +52,6 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
   auto* shared_tiles = reinterpret_cast<SharedTiles*>(dynamic_smem);
   half* sA = shared_tiles->A;
   half* sB = shared_tiles->B;
-
-  // initialize the result accumulator for each thread
-  float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
 
   // init synchronization barriers
   // the producer waits on empty and arrives on full
@@ -134,6 +132,10 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
 
     // iterate over multiple output files
     for (int output_tile = blockIdx.x; output_tile < tile_count; output_tile += gridDim.x) {
+      const int tile_m = output_tile / n_tiles;
+      const int tile_n = output_tile % n_tiles;
+      float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
+
       for (int phase = 0; phase < no_blocks_k_dim; phase++) {
         // to compute the correct queue position and slot phase
         // we need to know how many sub tiles (i.e. tiles occupying one slot) we have seen
@@ -151,7 +153,7 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
         // determine the base address of the current slot
         // for the a tile and the b tile
         half* tile_a = &sA[queue_position * BM * BK];
-        half* tile_b = &sB[queue_position * BM * BK] + consumer_id * WGMMA_N * BK;
+        half* tile_b = &sB[queue_position * BN * BK] + consumer_id * WGMMA_N * BK;
 
         // perform the WGMMA computation
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
@@ -185,7 +187,7 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
       const int lane_id = consumer_thread % 32;
 
       // check if this block has out of bounds elements
-      const bool full_tile = (blockIdx.y + 1) * BM <= M && (blockIdx.x + 1) * BN <= N;
+      const bool full_tile = (tile_m + 1) * BM <= M && (tile_n + 1) * BN <= N;
 
       const bool aligned = N % 2 == 0;
 
@@ -200,8 +202,8 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
             const int row = 16 * warp_id + (lane_id / 4) + ((reg_id / 2) % 2) * 8;
             const int col = (reg_id / 4) * 8 + (lane_id % 4) * 2;
 
-            const int c_row = blockIdx.y * BM + m_tile * WGMMA_M + row;
-            const int c_col = blockIdx.x * BN + consumer_id * WGMMA_N + col;
+            const int c_row = tile_m * BM + m_tile * WGMMA_M + row;
+            const int c_col = tile_n * BN + consumer_id * WGMMA_N + col;
 
             half2 packed = __floats2half2_rn(
               acc[m_tile][reg_id],
@@ -223,9 +225,9 @@ __global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap
             const int col =
                 (reg_id / 4) * 8 + (lane_id % 4) * 2 + (reg_id % 2);
 
-            const int c_row = blockIdx.y * BM + m_tile * WGMMA_M + row;
+            const int c_row = tile_m * BM + m_tile * WGMMA_M + row;
             const int c_col =
-                blockIdx.x * BN + consumer_id * WGMMA_N + col;
+                tile_n * BN + consumer_id * WGMMA_N + col;
 
             if (c_row < M && c_col < N) {
               C[c_row * N + c_col] = __float2half(acc[m_tile][reg_id]);
