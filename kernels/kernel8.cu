@@ -8,7 +8,7 @@
 
 // WGMMA tile dimensions
 constexpr int WGMMA_M = 64;
-constexpr int WGMMA_N = 128;
+constexpr int WGMMA_N = 256;
 constexpr int WGMMA_K = 16;
 
 static __device__ __forceinline__ void wait_for_phase(uint64_t* mbarrier,
@@ -162,6 +162,8 @@ void kernel8(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
   } else {
     // consumer warp gropus (threads 0 - 255)
     const int consumer_id = threadIdx.x / 128;
+    // Each warpgroup computes 64 rows across all 256 columns.
+    const int consumer_row = consumer_id * WGMMA_M;
     const int consumer_thread = threadIdx.x % 128;
     const int no_blocks_k_dim = (K + BK - 1) / BK;
     int queue_position = 0;
@@ -172,7 +174,7 @@ void kernel8(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
     for (int iteration = 0;
          schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
          ++iteration) {
-      float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
+      float acc[WGMMA_N / 2] = {};
 
       for (int k_tile = 0; k_tile < no_blocks_k_dim; k_tile++) {
         // wait for both TMA loads to complete this slot's full phase
@@ -180,8 +182,8 @@ void kernel8(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
 
         // determine the base address of the current slot
         // for the a tile and the b tile
-        half* tile_a = &sA[queue_position * BM * BK];
-        half* tile_b = &sB[queue_position * BN * BK] + consumer_id * WGMMA_N * BK;
+        half* tile_a = &sA[queue_position * BM * BK + consumer_row * BK];
+        half* tile_b = &sB[queue_position * BN * BK];
 
         // perform the WGMMA computation
         asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
@@ -189,15 +191,10 @@ void kernel8(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
         int no_wgmma_tiles = (BK + WGMMA_K - 1) / WGMMA_K;
 
         #pragma unroll
-        for (int m_tile = 0; m_tile < BM / WGMMA_M; m_tile++){
-          #pragma unroll
-          for (int k_offset = 0; k_offset < no_wgmma_tiles; k_offset++){
-            uint64_t desc_a = shared_mem_descriptor(
-                &tile_a[m_tile * WGMMA_M * BK + k_offset * WGMMA_K], BK);
-            uint64_t desc_b = shared_mem_descriptor(
-                &tile_b[k_offset * WGMMA_K], BK);
-            wgmma128(acc[m_tile], desc_a, desc_b);
-          }
+        for (int k_offset = 0; k_offset < no_wgmma_tiles; ++k_offset) {
+          uint64_t desc_a = shared_mem_descriptor(&tile_a[k_offset * WGMMA_K], BK);
+          uint64_t desc_b = shared_mem_descriptor(&tile_b[k_offset * WGMMA_K], BK);
+          wgmma256(acc, desc_a, desc_b);
         }
 
         asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
@@ -217,23 +214,20 @@ void kernel8(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
 
       // C is column-major. Each group of eight registers spans two rows
       // and two pairs of columns in the WGMMA accumulator layout.
+      const int row = tile_m * BM + consumer_row + 16 * warp_id + lane_id / 4;
       #pragma unroll
-      for (int m_tile = 0; m_tile < BM / WGMMA_M; ++m_tile) {
-        const int row = tile_m * BM + m_tile * WGMMA_M + 16 * warp_id + lane_id / 4;
-        #pragma unroll
-        for (int i = 0; i < WGMMA_N / 16; ++i) {
-          const int col = tile_n * BN + consumer_id * WGMMA_N + 16 * i + 2 * (lane_id % 4);
-          const float* d = &acc[m_tile][8 * i];
-          half* dst = C + col * M + row;
-          dst[0] = __float2half_rn(d[0]);
-          dst[M] = __float2half_rn(d[1]);
-          dst[8] = __float2half_rn(d[2]);
-          dst[M + 8] = __float2half_rn(d[3]);
-          dst[8 * M] = __float2half_rn(d[4]);
-          dst[9 * M] = __float2half_rn(d[5]);
-          dst[8 * M + 8] = __float2half_rn(d[6]);
-          dst[9 * M + 8] = __float2half_rn(d[7]);
-        }
+      for (int i = 0; i < WGMMA_N / 16; ++i) {
+        const int col = tile_n * BN + 16 * i + 2 * (lane_id % 4);
+        const float* d = &acc[8 * i];
+        half* dst = C + col * M + row;
+        dst[0] = __float2half_rn(d[0]);
+        dst[M] = __float2half_rn(d[1]);
+        dst[8] = __float2half_rn(d[2]);
+        dst[M + 8] = __float2half_rn(d[3]);
+        dst[8 * M] = __float2half_rn(d[4]);
+        dst[9 * M] = __float2half_rn(d[5]);
+        dst[8 * M + 8] = __float2half_rn(d[6]);
+        dst[9 * M + 8] = __float2half_rn(d[7]);
       }
     }
   }
