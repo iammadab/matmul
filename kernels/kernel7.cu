@@ -34,6 +34,8 @@ struct SharedTiles {
   alignas(SWIZZLE_ALIGNMENT) half B[BK * BN * QSIZE];
 };
 
+// responsible for scheduling closeby blocks 
+// for all active CTAs so that we have better L2 hit rate
 static __device__ __forceinline__ bool schedule_tile(
     int cta_id, int iteration, int tile_count, int m_tiles, int n_tiles,
     int& tile_m, int& tile_n) {
