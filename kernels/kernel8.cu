@@ -11,7 +11,6 @@ constexpr int WGMMA_M = 64;
 constexpr int WGMMA_N = 256;
 constexpr int WGMMA_K = 16;
 
-
 // TMA tile dimensions
 constexpr int BM = 128;
 constexpr int BN = 256;
