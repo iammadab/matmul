@@ -34,6 +34,40 @@ struct SharedTiles {
   alignas(SWIZZLE_ALIGNMENT) half B[BK * BN * QSIZE];
 };
 
+static __device__ __forceinline__ bool schedule_tile(
+    int cta_id, int iteration, int tile_count, int m_tiles, int n_tiles,
+    int& tile_m, int& tile_n) {
+  constexpr int GROUP_M = 16;
+  constexpr int GROUP_N = 8;
+  constexpr int GROUP_SIZE = GROUP_M * GROUP_N;
+
+  const int index = iteration * gridDim.x + cta_id;
+  if (index >= tile_count) return false;
+
+  // Complete groups need only one division by a runtime value.
+  if (m_tiles % GROUP_M == 0 && n_tiles % GROUP_N == 0) {
+    const int group = index / GROUP_SIZE;
+    const int groups_n = n_tiles / GROUP_N;
+    const int local = index % GROUP_SIZE;
+    tile_m = (group / groups_n) * GROUP_M + local / GROUP_N;
+    tile_n = (group % groups_n) * GROUP_N + local % GROUP_N;
+    return true;
+  }
+
+  // Pack partial groups at the bottom and right without padding the schedule.
+  const int band_size = GROUP_M * n_tiles;
+  const int first_m = (index / band_size) * GROUP_M;
+  const int rows = min(GROUP_M, m_tiles - first_m);
+  const int in_band = index % band_size;
+  const int group_size = rows * GROUP_N;
+  const int first_n = (in_band / group_size) * GROUP_N;
+  const int cols = min(GROUP_N, n_tiles - first_n);
+  const int local = in_band % group_size;
+  tile_m = first_m + local / cols;
+  tile_n = first_n + local % cols;
+  return true;
+}
+
 __global__ __launch_bounds__(288, 1)
 void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C, int tile_count, int m_tiles, int n_tiles) {
   // this kernel implements persistent kernels
@@ -78,20 +112,18 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
       constexpr uint32_t BYTES_B = BK * BN * sizeof(half);
 
       // iterate over multiple output tiles
-      for (int output_tile = blockIdx.x; output_tile < tile_count; output_tile += gridDim.x) {
+      int tile_m, tile_n;
+      for (int iteration = 0;
+           schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
+           ++iteration) {
         for (int k_tile = 0; k_tile < no_blocks_k_dim; k_tile++) {
           // to compute the correct queue position and slot phase
           // we need to know how many sub tiles (i.e. tiles occupying one slot) we have seen
           // so we can compute the exact queue position and phase
-          int nth_output_tile = output_tile / gridDim.x;
-          int no_sub_tiles_seen = nth_output_tile * no_blocks_k_dim + k_tile;
+          int no_sub_tiles_seen = iteration * no_blocks_k_dim + k_tile;
 
           const int queue_position = no_sub_tiles_seen % QSIZE;
           const uint32_t generation = no_sub_tiles_seen / QSIZE;
-
-          // convert the 1D output tile index, to a 2D tile co-oordinate
-          const int tile_m = output_tile / n_tiles;
-          const int tile_n = output_tile % n_tiles;
 
           // each slot starts empty, only block on barrier after looping
           if (generation > 0) {
@@ -131,17 +163,17 @@ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
     const int no_blocks_k_dim = (K + BK - 1) / BK;
 
     // iterate over multiple output files
-    for (int output_tile = blockIdx.x; output_tile < tile_count; output_tile += gridDim.x) {
-      const int tile_m = output_tile / n_tiles;
-      const int tile_n = output_tile % n_tiles;
+    int tile_m, tile_n;
+    for (int iteration = 0;
+         schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
+         ++iteration) {
       float acc[BM / WGMMA_M][WGMMA_N / 2] = {};
 
       for (int phase = 0; phase < no_blocks_k_dim; phase++) {
         // to compute the correct queue position and slot phase
         // we need to know how many sub tiles (i.e. tiles occupying one slot) we have seen
         // so we can compute the exact queue position and phase
-        int nth_output_tile = output_tile / gridDim.x;
-        int no_sub_tiles_seen = nth_output_tile * no_blocks_k_dim + phase;
+        int no_sub_tiles_seen = iteration * no_blocks_k_dim + phase;
 
         const int queue_position = no_sub_tiles_seen % QSIZE;
         const uint32_t generation = no_sub_tiles_seen / QSIZE;
