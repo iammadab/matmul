@@ -23,7 +23,9 @@
 //
 // launch configurations is where it is at.
 
-__global__ void kernel7() {}
+__global__ void kernel7(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C) {
+
+}
 
 static void launch_kernel7(int M, int N, int K, const half *A, const half *B,
                            half *C) {
@@ -38,10 +40,11 @@ static void launch_kernel7(int M, int N, int K, const half *A, const half *B,
   constexpr int THREADS_PER_BLOCK = 288;
   constexpr size_t DYNAMIC_SMEM_BYTES = sizeof(SharedTiles);
 
-  CHECK_ERR(cudaFuncSetAttribute(kernel6, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(DYNAMIC_SMEM_BYTES)));
+  CHECK_ERR(cudaFuncSetAttribute(kernel7, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(DYNAMIC_SMEM_BYTES)));
   
   // since we are launching persistent kernels, then this should be equal to the number of SMs
-  int sm_count;
+  int device, sm_count;
+  CHECK_ERR(cudaGetDevice(&device));
   CHECK_ERR(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
 
   // grid dimension
