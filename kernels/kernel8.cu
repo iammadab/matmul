@@ -11,10 +11,6 @@ constexpr int WGMMA_M = 64;
 constexpr int WGMMA_N = 256;
 constexpr int WGMMA_K = 16;
 
-static __device__ __forceinline__ void wait_for_phase(uint64_t* mbarrier,
-                                                      uint32_t phase) {
-  while (!cuda::ptx::mbarrier_try_wait_parity(mbarrier, phase)) {}
-}
 
 // TMA tile dimensions
 constexpr int BM = 128;
@@ -23,6 +19,10 @@ constexpr int BK = 64;
 
 // size of the shared queue for the producer and consumer
 constexpr int QSIZE = 3;
+
+static __device__ __forceinline__ void wait_for_phase(uint64_t* mbarrier, uint32_t phase) {
+  while (!cuda::ptx::mbarrier_try_wait_parity(mbarrier, phase)) {}
+}
 
 static __device__ __forceinline__ void advance_queue(int& slot, uint32_t& parity) {
   if (++slot == QSIZE) {
@@ -157,7 +157,6 @@ void kernel8(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, cons
           advance_queue(queue_position, parity);
         }
       }
-
     }
   } else {
     // consumer warp gropus (threads 0 - 255)
@@ -271,8 +270,7 @@ static void launch_kernel8(int M, int N, int K, const half *A, const half *B,
   CHECK_ERR(cudaGetLastError());
 }
 
-static void launch_cublas_column_major(int M, int N, int K, const half *A,
-                                       const half *B, half *C) {
+static void launch_cublas_column_major(int M, int N, int K, const half *A, const half *B, half *C) {
   // Row-major C^T has the same memory layout as column-major C.
   launch_cublas(N, M, K, B, A, C);
 }
