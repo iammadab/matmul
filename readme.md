@@ -19,19 +19,19 @@ modal run modal_run.py profile kernel9
 
 Use `cublas` or any kernel from `kernel2` through `kernel9`. Results go in `benchmarks/`.
 
-First time using Modal? Run `python -m pip install modal` and then `modal setup`. Profiling needs `ncu-ui` on your local `PATH` to open the report.
+Profiling needs `ncu-ui` on your local `PATH` to open the report.
 
 ## Worklog
 
 Throughput and percentages below come from the linked PR milestones unless noted. The cuBLAS baseline varied between runs.
 
-### Kernel 2: Tensor core matmul via TMA ([PR #1](https://github.com/iammadab/matmul/pull/1))
+### Kernel 2: Tensor core matmul via TMA (39% of cuBLAS) · [PR #1](https://github.com/iammadab/matmul/pull/1)
 
 This is the first kernel implementation. CUBLAS on the H100 achieves 760.83 TFLOP/s. This kernel achieves 297.79 TFLOP/s, approximately 39% of CUBLAS.
 
 The kernel assigns one warp group (4 warps, 128 threads) to a single 64 x 64 output tile. The TMA loads the input tiles needed to compute that output tile in 64 x 64 tile sizes, and performs 4 `m64n64k16` WGMMA instructions per input tile loaded, with a final store epilogue.
 
-### Kernel 3: Increasing tile sizes ([PR #2](https://github.com/iammadab/matmul/pull/2))
+### Kernel 3: Increasing tile sizes (46.5% of cuBLAS) · [PR #2](https://github.com/iammadab/matmul/pull/2)
 
 This PR makes a couple changes.
 
@@ -39,31 +39,31 @@ First I moved to a k-major layout, where the k dimension is the contiguous dimen
 
 Then for kernel3, I increased the tile size computed per warp group to 128 x 128, previously this was set to 64 x 64. Kernel3 runs at 349 TFLOP/s (46.5% of CUBLAS).
 
-### Kernel 4: Producer + consumer to hide load latency ([PR #3](https://github.com/iammadab/matmul/pull/3))
+### Kernel 4: Producer + consumer to hide load latency (66.5% of cuBLAS) · [PR #3](https://github.com/iammadab/matmul/pull/3)
 
 Overlapping TMA loads with computation now, found queue size = 2 to have the best performance.
 
 Kernel4 is now at 498 TFLOP/s (66.5% of CUBLAS), the biggest improvement was actually adding `#pragma unroll`.
 
-### Kernel 5: 128 x 256 tiles using two consumers ([PR #4](https://github.com/iammadab/matmul/pull/4))
+### Kernel 5: 128 x 256 tiles using two consumers (74% of cuBLAS) · [PR #4](https://github.com/iammadab/matmul/pull/4)
 
 Increases the output tile size computed by a single thread block from 128 x 128 to 128 x 256. The main thing we are taking advantage of is the fact that both use the same A tile, so we can take advantage of that data reuse, increasing our arithmetic intensity. This kernel achieved ~551 TFLOP/s which is ~74% of CUBLAS.
 
 I identified that the epilogue is wasting a lot of FLOPs so I'd address that in the next PR.
 
-### Kernel 6: Improved epilogue ([PR #5](https://github.com/iammadab/matmul/pull/5))
+### Kernel 6: Improved epilogue (85% of cuBLAS) · [PR #5](https://github.com/iammadab/matmul/pull/5)
 
 There is a structure in the epilogue where threads can pack two register writes into a single one. Doing this packing and also avoiding bound checks on every block lead to ~649 TFLOP/s (85% of CUBLAS).
 
 There is still a lot of optimization on the epilogue side.
 
-### Kernel 7: Persistent kernels ([PR #6](https://github.com/iammadab/matmul/pull/6))
+### Kernel 7: Persistent kernels (90.45% of cuBLAS) · [PR #6](https://github.com/iammadab/matmul/pull/6)
 
 Rather than launching a different thread block for each output tile, this PR makes one thread block responsible for multiple output tiles. The advantage of this is that we can overlap the store of an output tile with the load of the next output tile (reducing the critical path).
 
 To do this effectively we needed a custom schedule that allows higher L2 hit rate for the active thread blocks. I also added some improvement to the phase calculation, reducing instruction issue. Kernel7 reached 90.45% of CUBLAS.
 
-### Kernel 8: Column-major epilogue + switch to wgmma256 ([PR #7](https://github.com/iammadab/matmul/pull/7))
+### Kernel 8: Column-major epilogue + switch to wgmma256 (96% of cuBLAS) · [PR #7](https://github.com/iammadab/matmul/pull/7)
 
 This has two optimizations.
 
@@ -73,7 +73,7 @@ WGMMA: previously I was doing wgmma128, switch to wgmma256, so computing in 64 x
 
 The two optimizations combined takes us to ~719 TFLOP/s (~96% of CUBLAS).
 
-### Kernel 9: Async stores ([PR #9](https://github.com/iammadab/matmul/pull/9))
+### Kernel 9: Async stores (101% of cuBLAS) · [PR #9](https://github.com/iammadab/matmul/pull/9)
 
 At this point, the consumers were still writing the output directly to global memory. I was already overlapping loads with compute, so the next question was whether I could get the stores out of the way too.
 
