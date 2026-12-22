@@ -4,25 +4,22 @@ A CUDA matmul worklog, from a first Tensor Core kernel at **298 TFLOP/s** to asy
 
 ## Run on Modal
 
-From the repository root, install the Modal CLI and authenticate:
+From the repo root:
 
 ```sh
-python -m pip install modal
-modal setup
-```
-
-```sh
-modal run modal_run.py benchmark cublas
+# Benchmark kernel9 (async TMA stores)
 modal run modal_run.py benchmark kernel9
-```
 
-The targets covered here are `cublas` and `kernel2` through `kernel9`. Modal builds with CUDA 12.8.1 and runs on an H100. Custom kernels compare their output against cuBLAS before timing. Each benchmark averages 10 launches after 3 warmups and saves a timestamped result in `benchmarks/`.
+# Benchmark cuBLAS
+modal run modal_run.py benchmark cublas
 
-To profile a target with Nsight Compute, install `ncu-ui` locally and add it to your `PATH`. The runner captures a report on Modal, saves it in `benchmarks/`, and opens it locally:
-
-```sh
+# Profile kernel9 with Nsight Compute
 modal run modal_run.py profile kernel9
 ```
+
+Use `cublas` or any kernel from `kernel2` through `kernel9`. Results go in `benchmarks/`.
+
+First time using Modal? Run `python -m pip install modal` and then `modal setup`. Profiling needs `ncu-ui` on your local `PATH` to open the report.
 
 ## Worklog
 
