@@ -73,12 +73,6 @@ TARGETS = {
         # Skip cuBLAS + Kernel 9 correctness launches and three warmups.
         "profile_launch_skip": 5,
     },
-    "kernel10": {
-        "sources": ["cublas.cu", "kernels/kernel10.cu"],
-        "gencode": "arch=compute_90a,code=sm_90a",
-        # Skip cuBLAS + Kernel 10 correctness launches and three warmups.
-        "profile_launch_skip": 5,
-    },
 }
 
 
@@ -152,7 +146,7 @@ def main(*args: str):
         operation, target = args
     else:
         raise ValueError(
-            "usage: benchmark|profile cublas|kernel2|kernel3|kernel4|kernel5|kernel6|kernel7|kernel8|kernel9|kernel10"
+            "usage: benchmark|profile cublas|kernel2|kernel3|kernel4|kernel5|kernel6|kernel7|kernel8|kernel9"
         )
 
     print(f"operation: {operation} {target}")
