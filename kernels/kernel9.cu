@@ -3,6 +3,7 @@
 #include "wgmma.cuh"
 
 #include <assert.h>
+#include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda/ptx>
 
@@ -40,50 +41,58 @@ struct SharedTiles {
   alignas(SWIZZLE_ALIGNMENT) half B[BK * BN * QSIZE];
 };
 
+static __device__ __forceinline__ void multicast_b(
+    half* dst, const CUtensorMap* map, const int32_t (&coords)[2], uint64_t* full) {
+  const auto dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  const auto full_addr = static_cast<uint32_t>(__cvta_generic_to_shared(full));
+  constexpr uint16_t mask = 0b11;
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster "
+      "[%0], [%1, {%2, %3}], [%4], %5;"
+      :: "r"(dst_addr), "l"(map), "r"(coords[0]), "r"(coords[1]),
+         "r"(full_addr), "h"(mask) : "memory");
+}
+
 // responsible for scheduling closeby blocks 
 // for all active CTAs so that we have better L2 hit rate
-constexpr int CLUSTER_CTAS = 2;
-
 static __device__ __forceinline__ bool schedule_tile(
-    int cluster_id, int rank, int iteration, int m_tiles, int n_tiles,
+    int cta_id, int iteration, int tile_count, int m_tiles, int n_tiles,
     int& tile_m, int& tile_n) {
   constexpr int GROUP_M = 16;
-  constexpr int GROUP_N_PAIRS = 8 / CLUSTER_CTAS;
-  constexpr int GROUP_SIZE = GROUP_M * GROUP_N_PAIRS;
+  constexpr int GROUP_N = 8;
+  constexpr int GROUP_SIZE = GROUP_M * GROUP_N;
 
-  // Schedule horizontal pairs first; the rank picks a column within the pair.
-  const int n_pairs = n_tiles / CLUSTER_CTAS;
-  const int index = iteration * (gridDim.x / CLUSTER_CTAS) + cluster_id;
-  if (index >= m_tiles * n_pairs) return false;
+  const int index = iteration * gridDim.x + cta_id;
+  if (index >= tile_count) return false;
 
   // Complete groups need only one division by a runtime value.
-  if (m_tiles % GROUP_M == 0 && n_pairs % GROUP_N_PAIRS == 0) {
+  if (m_tiles % GROUP_M == 0 && n_tiles % GROUP_N == 0) {
     const int group = index / GROUP_SIZE;
-    const int groups_n = n_pairs / GROUP_N_PAIRS;
+    const int groups_n = n_tiles / GROUP_N;
     const int local = index % GROUP_SIZE;
-    tile_m = (group / groups_n) * GROUP_M + local / GROUP_N_PAIRS;
-    const int pair_n = (group % groups_n) * GROUP_N_PAIRS + local % GROUP_N_PAIRS;
-    tile_n = pair_n * CLUSTER_CTAS + rank;
+    // Consecutive indices select the two rows of a vertical pair.
+    tile_m = (group / groups_n) * GROUP_M + 2 * (local / (2 * GROUP_N)) + local % 2;
+    tile_n = (group % groups_n) * GROUP_N + (local / 2) % GROUP_N;
     return true;
   }
 
   // Pack partial groups at the bottom and right without padding the schedule.
-  const int band_size = GROUP_M * n_pairs;
+  const int band_size = GROUP_M * n_tiles;
   const int first_m = (index / band_size) * GROUP_M;
   const int rows = min(GROUP_M, m_tiles - first_m);
   const int in_band = index % band_size;
-  const int group_size = rows * GROUP_N_PAIRS;
-  const int first_pair = (in_band / group_size) * GROUP_N_PAIRS;
-  const int cols = min(GROUP_N_PAIRS, n_pairs - first_pair);
+  const int group_size = rows * GROUP_N;
+  const int first_n = (in_band / group_size) * GROUP_N;
+  const int cols = min(GROUP_N, n_tiles - first_n);
   const int local = in_band % group_size;
-  tile_m = first_m + local / cols;
-  tile_n = (first_pair + local % cols) * CLUSTER_CTAS + rank;
+  tile_m = first_m + 2 * (local / (2 * cols)) + local % 2;
+  tile_n = first_n + (local / 2) % cols;
   return true;
 }
 
 __global__ __launch_bounds__(288, 1)
-void __cluster_dims__(CLUSTER_CTAS, 1, 1)
-kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C, int m_tiles, int n_tiles) {
+void __cluster_dims__(2, 1, 1)
+kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __grid_constant__ CUtensorMap BMap, half *C, int tile_count, int m_tiles, int n_tiles) {
   // this kernel implements persistent kernels
   // so we launch the kernel once and that kernel is
   // responsible for multiple tiles.
@@ -94,8 +103,8 @@ kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __g
   // consumer 1 = thread 0 - 127
   // consumer 2 = thread 128 - 255
   // producer   = thread 256 - 287
-  const int cluster_id = blockIdx.x / CLUSTER_CTAS;
-  const int cluster_rank = blockIdx.x % CLUSTER_CTAS;
+  const int cluster_rank = blockIdx.x % 2;
+  const auto cluster = cooperative_groups::this_cluster();
 
   // Dynamic shared storage for the A and B tile queues
   extern __shared__ __align__(SWIZZLE_ALIGNMENT) unsigned char dynamic_smem[];
@@ -112,15 +121,18 @@ kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __g
   if (threadIdx.x == 0) {
     for (int i = 0; i < QSIZE; i++) {
       cuda::ptx::mbarrier_init(&full[i], 1);
-      // both consumer warpgroups must finish before the producer reuses a slot
-      cuda::ptx::mbarrier_init(&empty[i], 2);
+      // Rank 0 also waits for both consumers in rank 1 before multicasting B.
+      const int arrivals = cluster_rank == 0 ? 4 : 2;
+      cuda::ptx::mbarrier_init(&empty[i], arrivals);
       // Complete the initial empty phase so the first producer wait succeeds.
-      cuda::ptx::mbarrier_arrive(&empty[i]);
-      cuda::ptx::mbarrier_arrive(&empty[i]);
+      for (int arrival = 0; arrival < arrivals; ++arrival) {
+        cuda::ptx::mbarrier_arrive(&empty[i]);
+      }
     }
     cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+    cuda::ptx::fence_mbarrier_init(cuda::ptx::sem_release, cuda::ptx::scope_cluster);
   }
-  __syncthreads();
+  cluster.sync();
 
   if (threadIdx.x > 255) {
     // producer warp: thread 256 is the sole producer representative
@@ -135,16 +147,24 @@ kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __g
       // iterate over multiple output tiles
       int tile_m, tile_n;
       for (int iteration = 0;
-           schedule_tile(cluster_id, cluster_rank, iteration, m_tiles, n_tiles, tile_m, tile_n);
+           schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
            ++iteration) {
         for (int k_tile = 0; k_tile < no_blocks_k_dim; k_tile++) {
-          wait_for_phase(&empty[queue_position], parity);
+          if (cluster_rank == 0) {
+            while (!cuda::ptx::mbarrier_try_wait_parity(
+                cuda::ptx::sem_acquire, cuda::ptx::scope_cluster,
+                &empty[queue_position], parity)) {}
+          } else {
+            wait_for_phase(&empty[queue_position], parity);
+          }
 
           half* tile_a = &sA[queue_position * BM * BK];
           half* tile_b = &sB[queue_position * BK * BN];
           const uint32_t tx_bytes = BYTES_A + BYTES_B;
 
           // add byte arrival requirements
+          // B may complete on rank 1 first: tx-count can go negative, and
+          // the pending producer arrival keeps the full phase from advancing.
           cuda::ptx::mbarrier_arrive_expect_tx(
               cuda::ptx::sem_release, cuda::ptx::scope_cta,
               cuda::ptx::space_shared, &full[queue_position], tx_bytes);
@@ -157,10 +177,10 @@ kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __g
               cuda::ptx::space_cluster, cuda::ptx::space_global, tile_a, &AMap,
               coords_a, &full[queue_position]);
           
-          // async load B tile
-          cuda::ptx::cp_async_bulk_tensor(
-              cuda::ptx::space_cluster, cuda::ptx::space_global, tile_b, &BMap,
-              coords_b, &full[queue_position]);
+          // Rank 0 loads the shared B tile into both CTAs' queue slots.
+          if (cluster_rank == 0) {
+            multicast_b(tile_b, &BMap, coords_b, &full[queue_position]);
+          }
           advance_queue(queue_position, parity);
         }
       }
@@ -178,7 +198,7 @@ kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __g
     // iterate over multiple output files
     int tile_m, tile_n;
     for (int iteration = 0;
-         schedule_tile(cluster_id, cluster_rank, iteration, m_tiles, n_tiles, tile_m, tile_n);
+         schedule_tile(blockIdx.x, iteration, tile_count, m_tiles, n_tiles, tile_m, tile_n);
          ++iteration) {
       float acc[WGMMA_N / 2] = {};
 
@@ -210,6 +230,12 @@ kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __g
         // using its A and B tiles
         if (consumer_thread == 0) {
             cuda::ptx::mbarrier_arrive(&empty[queue_position]);
+            if (cluster_rank == 1) {
+              cuda::ptx::mbarrier_arrive(
+                  cuda::ptx::sem_release, cuda::ptx::scope_cluster,
+                  cuda::ptx::space_cluster,
+                  cluster.map_shared_rank(&empty[queue_position], 0));
+            }
         }
         advance_queue(queue_position, parity);
       }
@@ -237,12 +263,14 @@ kernel9(int M, int N, int K, const __grid_constant__ CUtensorMap AMap, const __g
       }
     }
   }
+  // Keep shared memory alive until both CTAs have finished remote accesses.
+  cluster.sync();
 }
 
 static void launch_kernel9(int M, int N, int K, const half *A, const half *B,
                            half *C) {
-  assert(M % BM == 0);
-  assert(N % (CLUSTER_CTAS * BN) == 0);
+  assert(M % (2 * BM) == 0);
+  assert(N % BN == 0);
   assert(K % BK == 0);
 
   // create tensor map A
@@ -273,8 +301,8 @@ static void launch_kernel9(int M, int N, int K, const half *A, const half *B,
   constexpr int MAX_CTAS = 128;
   int grid = sm_count > tile_count ? tile_count : sm_count;
   if (grid > MAX_CTAS) grid = MAX_CTAS;
-  grid -= grid % CLUSTER_CTAS;
-  kernel9<<<grid, THREADS_PER_BLOCK, DYNAMIC_SMEM_BYTES>>>(M, N, K, AMap, BMap, C, m_tiles, n_tiles);
+  grid -= grid % 2;
+  kernel9<<<grid, THREADS_PER_BLOCK, DYNAMIC_SMEM_BYTES>>>(M, N, K, AMap, BMap, C, tile_count, m_tiles, n_tiles);
   CHECK_ERR(cudaGetLastError());
 }
 

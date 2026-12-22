@@ -67,6 +67,12 @@ TARGETS = {
         # Skip cuBLAS + Kernel 8 correctness launches and three warmups.
         "profile_launch_skip": 5,
     },
+    "kernel9": {
+        "sources": ["cublas.cu", "kernels/kernel9.cu"],
+        "gencode": "arch=compute_90a,code=sm_90a",
+        # Skip cuBLAS + Kernel 9 correctness launches and three warmups.
+        "profile_launch_skip": 5,
+    },
 }
 
 
@@ -105,7 +111,7 @@ def benchmark_remote(target: str):
 def profile_remote(target: str):
     executable = build_benchmark(target)
     report_base = f"/tmp/{target}"
-    subprocess.run(
+    result = subprocess.run(
         [
             "ncu",
             "--set",
@@ -123,8 +129,12 @@ def profile_remote(target: str):
             report_base,
             executable,
         ],
-        check=True,
+        check=False,
     )
+    if result.returncode != 0:
+        for log in sorted(Path("/tmp").glob("nsight-compute-*.log")):
+            print(f"{log.name}:\n{log.read_text(errors='replace')[-8192:]}", flush=True)
+        result.check_returncode()
     reports = list(Path("/tmp").glob(f"{target}.ncu-rep*"))
     if len(reports) != 1:
         raise RuntimeError("expected one Nsight Compute report")
@@ -140,7 +150,7 @@ def main(*args: str):
         operation, target = args
     else:
         raise ValueError(
-            "usage: benchmark|profile cublas|kernel2|kernel3|kernel4|kernel5|kernel6|kernel7|kernel8"
+            "usage: benchmark|profile cublas|kernel2|kernel3|kernel4|kernel5|kernel6|kernel7|kernel8|kernel9"
         )
 
     print(f"operation: {operation} {target}")
